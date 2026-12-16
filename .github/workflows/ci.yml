@@ -7,10 +7,54 @@ jobs:
       run:
         working-directory: test/agent
     steps:
-      - uses: actions/checkout@master
+      - uses: actions/checkout@v4
       - run: ./test.sh
-  meta-data-test:
+
+  linux:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [g++, clang++]
+        tls: ["OFF", "ON"]
     steps:
-      - uses: actions/checkout@master
-      - run: ./test/meta/test.sh
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libssl-dev
+      - run: cmake -S test -B build -DCMAKE_CXX_COMPILER=${{ matrix.compiler }} -DVRPC_USE_BUNDLED_BOOST=ON -DVRPC_WITH_TLS=${{ matrix.tls }}
+      - run: cmake --build build --parallel
+      - run: ctest --test-dir build --output-on-failure
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: ["address,undefined", "thread"]
+    steps:
+      - uses: actions/checkout@v4
+      # The thread sanitizer does not start with more random bits than this
+      - run: sudo sysctl vm.mmap_rnd_bits=28
+      - run: ./test/worker/test.sh -g -fsanitize=${{ matrix.sanitizer }} -fno-sanitize-recover=all
+
+  # Visual Studio, 32 bit being what agents for vendor libraries often need
+  windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [Win32, x64]
+        tls: ["OFF", "ON"]
+    env:
+      TRIPLET: ${{ matrix.arch == 'Win32' && 'x86' || 'x64' }}-windows-static
+    steps:
+      - uses: actions/checkout@v4
+      - if: matrix.tls == 'ON'
+        uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\vcpkg\archives
+          key: vcpkg-openssl-${{ env.TRIPLET }}
+      - if: matrix.tls == 'ON'
+        run: vcpkg install openssl:$env:TRIPLET
+      - run: cmake -S test -B build -A ${{ matrix.arch }} -DVRPC_USE_BUNDLED_BOOST=ON -DVRPC_WITH_TLS=${{ matrix.tls }} -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET="$env:TRIPLET" -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+      - run: cmake --build build --config Release --parallel
+      - run: ctest --test-dir build -C Release --output-on-failure

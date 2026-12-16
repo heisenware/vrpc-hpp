@@ -1251,10 +1251,15 @@ struct RegisterStaticFunctionX {
                   _15, _16, _17, _18, _19, _20, _21, _22, _23, _24, _25, _26,  \
                   _27, _28, _29, _30 /* ad nauseam */, COUNT, ...)             \
   COUNT
-#define VA_SIZE(...)                                                         \
-  GET_COUNT(__VA_ARGS__, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, \
-            17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1)
-#define VA_SELECT(NAME, ...) SELECT(NAME, VA_SIZE(__VA_ARGS__))(__VA_ARGS__)
+// Visual Studio's traditional preprocessor hands __VA_ARGS__ on as a single
+// argument; scanning the result once more takes it apart
+#define _VRPC_EXPAND(x) x
+#define VA_SIZE(...)                                                          \
+  _VRPC_EXPAND(GET_COUNT(__VA_ARGS__, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, \
+                         20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, \
+                         6, 5, 4, 3, 2, 1))
+#define VA_SELECT(NAME, ...) \
+  _VRPC_EXPAND(SELECT(NAME, VA_SIZE(__VA_ARGS__))(__VA_ARGS__))
 
 #define VRPC_CTOR(...) VA_SELECT(VRPC_CTOR, __VA_ARGS__)
 #define VRPC_MEMBER_FUNCTION(...) VA_SELECT(VRPC_MEMBER_FUNCTION, __VA_ARGS__)
