@@ -2,10 +2,18 @@
 #define MQTT_USE_TLS
 #endif
 
+#include <atomic>
 #include <bitset>
+#include <chrono>
+#include <cstdlib>
+#include <deque>
+#include <exception>
+#include <functional>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <thread>
 
 #include <vrpc/adapter.hpp>
 #include <vrpc/json.hpp>
@@ -15,8 +23,21 @@ using namespace std::chrono_literals;
 
 #define VRPC_PROTOCOL_VERSION 3
 
+// What the process exits with when a call is stuck (Options::stuck_after)
+#define VRPC_EXIT_CODE_STUCK 70
+
 namespace vrpc {
 
+/**
+ * Two threads share the work, so that a bound function may block for as long
+ * as it likes without taking the agent offline:
+ *
+ * - the worker is the thread that calls serve(). Every bound constructor,
+ *   function and destructor runs here, one at a time.
+ * - the MQTT thread connects, pings, receives, publishes and reconnects. It
+ *   never runs a bound function. It alone decides about calls - whether one is
+ *   accepted, overdue or stuck - so nothing of that needs a lock.
+ */
 class VrpcAgent {
   struct BrokerInfo {
     std::string host;
@@ -34,11 +55,21 @@ class VrpcAgent {
   BrokerInfo _broker;
   mqtt::qos _qos;
 
+  // The MQTT thread's and the worker's event loop. They are declared ahead of
+  // the client, which has to be gone before they are.
+  boost::asio::io_context _ioc;
+  boost::asio::io_context _calls;
+
   // Isolated instances
   typedef std::unordered_map<std::string,
                              std::set<std::pair<std::string, std::string>>>
       IsolatedInstances;
   IsolatedInstances _isolated_instances;
+
+  // Calls the worker did not start yet, and the one it runs
+  struct Call;
+  std::deque<std::shared_ptr<Call>> _waiting;
+  std::shared_ptr<Call> _current;
 
 #ifdef VRPC_USE_TLS
 
@@ -63,10 +94,21 @@ class VrpcAgent {
   using packet_id_t =
       typename std::remove_reference_t<decltype(*_client)>::packet_id_t;
 
-  // event loop
-  boost::asio::io_context _ioc;
+  std::function<void()> _on_worker_start;
+  std::function<void()> _on_worker_stop;
+  std::chrono::milliseconds _call_timeout;
+  std::size_t _max_queued_calls;
+  std::chrono::milliseconds _stuck_after;
 
  public:
+  // Describes a call to Options::on_stuck
+  struct CallInfo {
+    std::string class_name;
+    std::string instance;  // "__static__" for a static function
+    std::string function;
+    std::chrono::milliseconds running;
+  };
+
   // agent configuration
   struct Options {
     std::string agent;
@@ -81,10 +123,40 @@ class VrpcAgent {
 #else
     std::string broker = "tcp://vrpc.io:1883";
 #endif
+
+    // Runs on the worker before the agent connects, e.g. to initialize a
+    // library that is bound to a thread
+    std::function<void()> on_worker_start;
+    // Runs on the worker after the agent ended. All instances are deleted
+    // before, on the worker as well.
+    std::function<void()> on_worker_stop;
+
+    // A call that runs longer is answered with an error. It can not be
+    // canceled: until it returns, every other call is answered as busy.
+    // Zero: no limit.
+    std::chrono::milliseconds call_timeout{0};
+    // How many calls may wait for the running one, further ones are answered
+    // as busy. Zero: no limit.
+    std::size_t max_queued_calls = 0;
+
+    // A call that runs longer ends the process with VRPC_EXIT_CODE_STUCK: the
+    // only safe reset of a library that does not return. Meant for agents that
+    // a service manager restarts. Zero: never.
+    std::chrono::milliseconds stuck_after{0};
+    // Runs on the MQTT thread before the process ends. Returning true keeps
+    // the process, and asks again after another stuck_after.
+    std::function<bool(const CallInfo&)> on_stuck;
   };
 
   static std::shared_ptr<VrpcAgent> from_commandline(int argc, char** argv) {
-    Options opts;
+    return VrpcAgent::from_commandline(argc, argv, Options());
+  }
+
+  // Takes what the command line does not say from the given options
+  static std::shared_ptr<VrpcAgent> from_commandline(int argc,
+                                                     char** argv,
+                                                     const Options& defaults) {
+    Options opts(defaults);
     std::vector<std::string> args(argv + 1, argv + argc);
     if (VrpcAgent::parse_commandline(args, opts)) {
       if (opts.agent == "") {
@@ -99,12 +171,13 @@ class VrpcAgent {
     return std::shared_ptr<VrpcAgent>(new VrpcAgent(options));
   }
 
+  // Connects and executes calls on this very thread until the agent ends
   void serve() {
     std::cout << "Domain : " << _domain << std::endl;
     std::cout << "Agent  : " << _agent << std::endl;
     std::cout << "Broker : " << _url << std::endl;
     std::cout << "Username : " << _username << std::endl;
-    std::cout << "Password : " << _password << std::endl;
+    std::cout << "Password : " << (_password.empty() ? "" : "***") << std::endl;
     std::cout << "Connecting to message broker... " << std::flush;
 
     // setup client
@@ -160,17 +233,7 @@ class VrpcAgent {
         [&](bool sp, mqtt::connect_return_code connack_return_code) {
           if (connack_return_code == mqtt::connect_return_code::accepted) {
             std::cout << "[OK]" << std::endl;
-            publish_agent_info();
-            auto topics = generate_topics();
-            for (const auto& topic : topics) {
-              _client->subscribe(topic, _qos);
-            }
-            // Publish class information
-            const auto& classes = LocalFactory::get_classes();
-            for (const auto& klass : classes) {
-              publish_class_info(klass);
-              publish_class_info_concise(klass);
-            }
+            on_connected();
           }
           return true;
         });
@@ -183,72 +246,13 @@ class VrpcAgent {
       _VRPC_DEBUG << "message received." << std::endl;
       _VRPC_DEBUG << "topic: " << topic_b << std::endl;
       _VRPC_DEBUG << "contents: " << contents << std::endl;
-
       const std::string topic(topic_b);
-      const auto tokens = VrpcAgent::tokenize(topic, "/");
-
-      // Special case: clientInfo message
-      if (tokens.size() == 4 && tokens[3] == "__clientInfo__") {
-        auto j = json::parse(std::string(contents));
-        if (j["status"].get<std::string>() == "offline") {
-          const std::string client = topic.substr(0, topic.length() - 15);
-          const auto it = _isolated_instances.find(client);
-          if (it != _isolated_instances.end()) {
-            for (const auto& p : it->second) {
-              json j{{"c", p.second},
-                     {"f", "__delete__"},
-                     {"a", json::array({p.first})}};
-              LocalFactory::call(j);
-            }
-            _client->unsubscribe(client + "/__clientInfo__");
-          }
-        }
-        return true;
+      try {
+        on_message(topic, std::string(contents));
+      } catch (const std::exception& e) {
+        // Anybody may send anything, that must not end the agent
+        warn("ignored a malformed message on " + topic + ": " + e.what());
       }
-
-      if (tokens.size() != 5) {
-        std::cerr << "Received message with invalid topic URI" << std::endl;
-        return true;
-      }
-
-      // call execution will be handled by the event-loop
-      boost::asio::post(_ioc, [&, contents, tokens]() {
-        // TODO try witout string
-        auto j = json::parse(std::string(contents));
-        const std::string klass = tokens[2];
-        const std::string instance = tokens[3];
-        const std::string function = tokens[4];
-        const std::string sender = j.at("s");
-        // set context for correct call
-        j["c"] = instance == "__static__" ? klass : instance;
-        // set function
-        j["f"] = function;
-
-        // The actual call to the existing code
-        // NOTE: the json object is mutated during the call
-        LocalFactory::call(j);
-
-        // Lifetime handling
-        if (function == "__createIsolated__") {
-          // Return value = instance
-          const std::string instance(j["r"].get<std::string>());
-          subscribe_to_instance(klass, instance);
-          register_isolated_instance(instance, klass, sender);
-        } else if (function == "__createShared__") {
-          const std::string instance(j["r"].get<std::string>());
-          subscribe_to_instance(klass, instance);
-          // Publish classInfo message (as number of instances changed)
-          publish_class_info(klass);
-          publish_class_info_concise(klass);
-        } else if (function == "__delete__") {
-          unsubscribe_from_instance(klass, instance);
-          publish_class_info(klass);
-          publish_class_info_concise(klass);
-          unregister_isolated_instance(instance, klass, sender);
-        }
-        // RPC answer goes here
-        _client->publish(sender, j.dump(), _qos);
-      });
       return true;
     });
 
@@ -264,28 +268,89 @@ class VrpcAgent {
       reconnect();
     });
 
-    // Connect
-    mqtt::error_code ec;
-    _client->connect(ec);
-    if (ec) {
-      std::cout << "error " << ec.message() << std::endl;
-      reconnect();
+    if (_on_worker_start) _on_worker_start();
+
+    const auto keep_ioc = boost::asio::make_work_guard(_ioc);
+    const auto keep_calls = boost::asio::make_work_guard(_calls);
+    std::exception_ptr failure;
+    _is_serving = true;
+    std::thread mqtt_thread([&] {
+      try {
+        mqtt::error_code ec;
+        _client->connect(ec);
+        if (ec) {
+          std::cout << "error " << ec.message() << std::endl;
+          reconnect();
+        }
+        _ioc.run();
+      } catch (...) {
+        failure = std::current_exception();
+      }
+      _calls.stop();
+    });
+    _calls.run();
+    mqtt_thread.join();
+    _is_serving = false;
+
+    if (_on_worker_stop) {
+      LocalFactory::delete_instances();
+      _on_worker_stop();
     }
-    _ioc.run();
+    if (failure) std::rethrow_exception(failure);
   }
 
+  // Takes the agent offline and lets serve() return, once the call that runs
+  // has returned. May be called from any thread, bound functions included.
   void end() {
-    _client->publish(_domain + "/" + _agent + "/__agentInfo__",
-                     json{{"status", "offline"},
-                          {"hostname", VrpcAgent::get_hostname()},
-                          {"v", VRPC_PROTOCOL_VERSION}}
-                         .dump(),
-                     _qos | mqtt::retain::yes);
-    _client->disconnect(3s);
-    _ioc.stop();
+    if (!_is_serving) {
+      _ioc.stop();
+      _calls.stop();
+      return;
+    }
+    const auto done = std::make_shared<std::promise<void>>();
+    auto is_done = done->get_future();
+    // Runs at once when this is the MQTT thread already
+    boost::asio::dispatch(_ioc, [this, done]() {
+      publish_offline();
+      _client->disconnect(3s);
+      _ioc.stop();
+      done->set_value();
+    });
+    // A connection trial may keep the MQTT thread busy
+    is_done.wait_for(5s);
   }
 
  private:
+  typedef std::chrono::steady_clock Clock;
+
+  std::function<bool(const CallInfo&)> _on_stuck;
+  boost::asio::steady_timer _overdue_timer;
+  boost::asio::steady_timer _stuck_timer;
+  std::atomic<bool> _is_serving{false};
+
+  // A request on its way through the worker
+  struct Call {
+    enum State { waiting, running, refused };
+
+    json request;        // becomes the answer, the worker's while it runs
+    json id;             // of the request, to answer ahead of the worker
+    std::string sender;  // empty when the agent itself calls
+    std::string klass;
+    std::string instance;
+    std::string function;
+    // Decides between the worker that takes it and the MQTT thread that
+    // refuses it
+    std::atomic<int> state{waiting};
+    // MQTT thread only
+    bool is_overdue = false;
+    Clock::time_point started;
+
+    std::string name() const {
+      return (instance == "__static__" ? klass : instance) + "::" + function;
+    }
+  };
+  typedef std::shared_ptr<Call> CallPtr;
+
   VrpcAgent(const Options& options)
       : _domain(options.domain),
         _agent(options.agent),
@@ -294,7 +359,16 @@ class VrpcAgent {
         _version(options.version),
         _url(options.broker),
         _broker(VrpcAgent::extract_broker_info(options.broker)),
-        _qos(options.best_effort ? mqtt::qos::at_most_once : _qos) {
+        _qos(options.best_effort ? mqtt::qos::at_most_once
+                                 : mqtt::qos::at_least_once),
+        _on_worker_start(options.on_worker_start),
+        _on_worker_stop(options.on_worker_stop),
+        _call_timeout(options.call_timeout),
+        _max_queued_calls(options.max_queued_calls),
+        _stuck_after(options.stuck_after),
+        _on_stuck(options.on_stuck),
+        _overdue_timer(_ioc),
+        _stuck_timer(_ioc) {
     // TODO validate domain and agent
     if (_agent.empty()) {
       _agent = VrpcAgent::generate_agent_name();
@@ -321,8 +395,299 @@ class VrpcAgent {
         topic = i.substr(5);
       }
 
-      _client->publish(topic, j.dump(), _qos);
+      publish(topic, j.dump());
     });
+  }
+
+  // May be called from any thread
+  void publish(const std::string& topic, const std::string& payload) {
+    boost::asio::dispatch(_ioc, [this, topic, payload]() {
+      _client->publish(topic, payload, _qos);
+    });
+  }
+
+  static void warn(const std::string& message) {
+    std::cerr << "[WARNING] " + message + "\n" << std::flush;
+  }
+
+  static std::string in_seconds(const std::chrono::milliseconds& duration) {
+    std::ostringstream ss;
+    ss << duration.count() / 1000.0 << " s";
+    return ss.str();
+  }
+
+  static std::chrono::milliseconds since(const Clock::time_point& start) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() -
+                                                                 start);
+  }
+
+  void on_connected() {
+    publish_agent_info();
+    for (const auto& topic : generate_topics()) {
+      _client->subscribe(topic, _qos);
+    }
+    // The broker knows nothing of an earlier connection: instances that were
+    // created since are to be subscribed again
+    const auto& classes = LocalFactory::get_classes();
+    for (const auto& klass : classes) {
+      for (const auto& instance : LocalFactory::get_instances(klass)) {
+        subscribe_to_instance(klass, instance);
+      }
+    }
+    for (const auto& client : _isolated_instances) {
+      _client->subscribe(client.first + "/__clientInfo__", _qos);
+      for (const auto& p : client.second) {
+        subscribe_to_instance(p.second, p.first);
+      }
+    }
+    // Publish class information
+    for (const auto& klass : classes) {
+      publish_class_info(klass);
+      publish_class_info_concise(klass);
+    }
+  }
+
+  void on_message(const std::string& topic, const std::string& contents) {
+    const auto tokens = VrpcAgent::tokenize(topic, "/");
+
+    // Special case: clientInfo message
+    if (tokens.size() == 4 && tokens[3] == "__clientInfo__") {
+      const auto j = json::parse(contents);
+      if (j.at("status").get<std::string>() == "offline") {
+        on_client_offline(topic.substr(0, topic.length() - 15));
+      }
+      return;
+    }
+
+    if (tokens.size() != 5) {
+      std::cerr << "Received message with invalid topic URI" << std::endl;
+      return;
+    }
+
+    const auto call = std::make_shared<Call>();
+    call->request = json::parse(contents);
+    json& j = call->request;
+    call->sender = j.at("s").get<std::string>();
+    call->id = j.value("i", json());
+    call->klass = tokens[2];
+    call->instance = tokens[3];
+    call->function = tokens[4];
+    // set context for correct call
+    j["c"] = call->instance == "__static__" ? call->klass : call->instance;
+    // set function
+    j["f"] = call->function;
+
+    if (_current && _current->is_overdue) {
+      refuse(call, "agent is busy: call to '" + _current->name() +
+                       "' is running for " +
+                       in_seconds(since(_current->started)));
+    } else if (_max_queued_calls &&
+               _waiting.size() + (_current ? 1 : 0) > _max_queued_calls) {
+      refuse(call, "agent is busy: " + std::to_string(_max_queued_calls) +
+                       " calls are waiting already");
+    } else {
+      enqueue(call);
+    }
+  }
+
+  void on_client_offline(const std::string& client) {
+    const auto it = _isolated_instances.find(client);
+    if (it == _isolated_instances.end()) return;
+    const auto instances = it->second;
+    _isolated_instances.erase(it);
+    _client->unsubscribe(client + "/__clientInfo__");
+    for (const auto& p : instances) {
+      // Destructors belong on the worker, too
+      const auto call = std::make_shared<Call>();
+      call->klass = p.second;
+      call->instance = "__static__";
+      call->function = "__delete__";
+      call->request = {
+          {"c", p.second}, {"f", "__delete__"}, {"a", json::array({p.first})}};
+      enqueue(call);
+      unsubscribe_from_instance(p.second, p.first);
+    }
+  }
+
+  void enqueue(const CallPtr& call) {
+    _waiting.push_back(call);
+    boost::asio::post(_calls, [this, call]() { execute(call); });
+  }
+
+  // The only function that runs on the worker
+  void execute(const CallPtr& call) {
+    int expected = Call::waiting;
+    if (!call->state.compare_exchange_strong(expected, Call::running)) return;
+    const auto started = Clock::now();
+    boost::asio::post(_ioc, [=]() { on_started(call, started); });
+    // NOTE: the json object is mutated during the call
+    json& j = call->request;
+    try {
+      LocalFactory::call(j);
+    } catch (const std::exception& e) {
+      j["e"] = std::string(e.what());
+    } catch (...) {
+      j["e"] = "Unknown exception";
+    }
+    const std::string answer = encode(j);
+    _VRPC_DEBUG << call->name() + " took " + in_seconds(since(started)) + ": " +
+                       answer
+                << std::endl;
+    boost::asio::post(_ioc, [=]() { on_finished(call, answer); });
+  }
+
+  // A result that JSON can not represent (text that is not UTF-8) must reach
+  // the caller as error
+  static std::string encode(json& j) {
+    try {
+      return j.dump();
+    } catch (const std::exception& e) {
+      if (!j.contains("e")) {
+        j["e"] = std::string("Could not encode the result: ") + e.what();
+      }
+      j.erase("r");
+      return j.dump(-1, ' ', false, json::error_handler_t::replace);
+    }
+  }
+
+  void on_started(const CallPtr& call, const Clock::time_point& started) {
+    // Usually the first one
+    for (auto it = _waiting.begin(); it != _waiting.end(); ++it) {
+      if (*it == call) {
+        _waiting.erase(it);
+        break;
+      }
+    }
+    _current = call;
+    call->started = started;
+    if (_call_timeout.count() > 0) {
+      _overdue_timer.expires_at(started + _call_timeout);
+      _overdue_timer.async_wait([=](const boost::system::error_code& ec) {
+        if (!ec && _current == call) on_overdue(call);
+      });
+    }
+    if (_stuck_after.count() > 0) {
+      _stuck_timer.expires_at(started + _stuck_after);
+      wait_for_stuck(call);
+    }
+  }
+
+  void on_finished(const CallPtr& call, const std::string& answer) {
+    _current.reset();
+    _overdue_timer.cancel();
+    _stuck_timer.cancel();
+    // What the call did to instances holds, whether somebody waits for the
+    // answer or not
+    if (!call->request.contains("e")) update_instances(*call);
+    if (call->is_overdue) {
+      warn("call to '" + call->name() + "' returned after " +
+           in_seconds(since(call->started)) + ", nobody waits for it any more");
+    } else if (!call->sender.empty()) {
+      publish(call->sender, answer);
+    }
+  }
+
+  // Lifetime handling
+  void update_instances(const Call& call) {
+    if (call.function == "__createIsolated__") {
+      const auto instance = call.request.at("r").get<std::string>();
+      subscribe_to_instance(call.klass, instance);
+      register_isolated_instance(instance, call.klass, call.sender);
+    } else if (call.function == "__createShared__") {
+      const auto instance = call.request.at("r").get<std::string>();
+      subscribe_to_instance(call.klass, instance);
+      // Publish classInfo message (as number of instances changed)
+      publish_class_info(call.klass);
+      publish_class_info_concise(call.klass);
+    } else if (call.function == "__delete__" && !call.sender.empty()) {
+      const auto instance = call.request.at("a").at(0).get<std::string>();
+      unsubscribe_from_instance(call.klass, instance);
+      publish_class_info(call.klass);
+      publish_class_info_concise(call.klass);
+      unregister_isolated_instance(instance, call.klass, call.sender);
+    }
+  }
+
+  void on_overdue(const CallPtr& call) {
+    call->is_overdue = true;
+    const std::string message = "call to '" + call->name() +
+                                "' timed out after " +
+                                in_seconds(_call_timeout);
+    warn(message);
+    if (!call->sender.empty()) answer_error(*call, message);
+    // Nobody knows when the calls behind it get their turn
+    std::deque<CallPtr> waiting;
+    waiting.swap(_waiting);
+    for (const auto& other : waiting) {
+      int expected = Call::waiting;
+      if (other->sender.empty()) {
+        _waiting.push_back(other);
+      } else if (other->state.compare_exchange_strong(expected,
+                                                      Call::refused)) {
+        refuse(other, "agent is busy: " + message);
+      } else {
+        // The worker was faster
+        _waiting.push_back(other);
+      }
+    }
+  }
+
+  void refuse(const CallPtr& call, const std::string& reason) {
+    warn("refused call to '" + call->name() + "', " + reason);
+    answer_error(*call, reason);
+  }
+
+  void answer_error(const Call& call, const std::string& message) {
+    publish(call.sender, json{{"i", call.id},
+                              {"s", call.sender},
+                              {"e", message},
+                              {"v", VRPC_PROTOCOL_VERSION}}
+                             .dump());
+  }
+
+  void wait_for_stuck(const CallPtr& call) {
+    _stuck_timer.async_wait([=](const boost::system::error_code& ec) {
+      if (ec || _current != call) return;
+      const CallInfo info{call->klass, call->instance, call->function,
+                          since(call->started)};
+      warn("call to '" + call->name() + "' is stuck, it is running for " +
+           in_seconds(info.running));
+      bool is_kept = false;
+      try {
+        is_kept = _on_stuck && _on_stuck(info);
+      } catch (const std::exception& e) {
+        warn(std::string("on_stuck failed: ") + e.what());
+      } catch (...) {
+        warn("on_stuck failed");
+      }
+      if (is_kept) {
+        _stuck_timer.expires_after(_stuck_after);
+        wait_for_stuck(call);
+        return;
+      }
+      warn("ending the process");
+      publish_offline();
+      VrpcAgent::exit_now(VRPC_EXIT_CODE_STUCK);
+    });
+  }
+
+  // Neither runs destructors nor waits for the worker, that would hang
+  static void exit_now(int code) {
+    std::cout << std::flush;
+#ifdef _WIN32
+    // Even ExitProcess may hang: it calls into every loaded DLL
+    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+#endif
+    std::_Exit(code);
+  }
+
+  void publish_offline() {
+    _client->publish(_domain + "/" + _agent + "/__agentInfo__",
+                     json{{"status", "offline"},
+                          {"hostname", VrpcAgent::get_hostname()},
+                          {"v", VRPC_PROTOCOL_VERSION}}
+                         .dump(),
+                     _qos | mqtt::retain::yes);
   }
 
   static bool parse_commandline(const std::vector<std::string>& args,
@@ -331,15 +696,21 @@ class VrpcAgent {
     for (size_t i = 0; i < size; ++i) {
       const std::string arg(args[i]);
       if (arg == "--help") {
-        std::cout << "usage: " << args[0]
-                  << " -d <domain> -a <agent> -u <user> -p "
-                     "<password> -b <broker> -l <load-plugin> "
-                     "--bestEffort --no-bestEffort"
-                  << std::endl;
+        std::cout
+            << "options: -d <domain> -a <agent> -u <user> -p <password> "
+               "-b <broker> -v <version> -l <load-plugin> "
+               "--bestEffort --no-bestEffort\n"
+               "  --call-timeout <seconds>  answer a call that runs longer "
+               "with an error\n"
+               "  --max-queued-calls <n>    refuse calls when n are waiting\n"
+               "  --stuck-after <seconds>   end the process when a call runs "
+               "longer"
+            << std::endl;
         return false;
       }
       if (arg == "--version") {
-        std::cout << "3.0.0" << std::endl;
+        std::cout << VRPC_VERSION_MAJOR << "." << VRPC_VERSION_MINOR << "."
+                  << VRPC_VERSION_PATCH << std::endl;
         return false;
       }
       if (arg == "-d" && ++i < size) {
@@ -360,9 +731,34 @@ class VrpcAgent {
         opts.best_effort = true;
       } else if (arg == "--no-bestEffort") {
         opts.best_effort = false;
+      } else if (arg == "--call-timeout" || arg == "--stuck-after" ||
+                 arg == "--max-queued-calls") {
+        const double number = parse_number(++i < size ? args[i] : "");
+        if (number < 0) {
+          std::cerr << arg << " needs a number that is not negative"
+                    << std::endl;
+          return false;
+        }
+        const std::chrono::milliseconds ms(
+            static_cast<std::int64_t>(number * 1000));
+        if (arg == "--call-timeout") {
+          opts.call_timeout = ms;
+        } else if (arg == "--stuck-after") {
+          opts.stuck_after = ms;
+        } else {
+          opts.max_queued_calls = static_cast<std::size_t>(number);
+        }
       }
     }
     return true;
+  }
+
+  // Returns -1 for anything but a number from zero to a billion
+  static double parse_number(const std::string& text) {
+    std::istringstream is(text);
+    double number;
+    const bool is_number = (is >> number) && is.eof();
+    return is_number && number >= 0 && number <= 1e9 ? number : -1;
   }
 
   static BrokerInfo extract_broker_info(const std::string& broker) {
@@ -568,8 +964,7 @@ class VrpcAgent {
       it->second.insert({instance, klass});
     } else {  // new client
       _isolated_instances[client_id].insert({instance, klass});
-      _client->subscribe(client_id + "/__clientInfo__",
-                         _qos);
+      _client->subscribe(client_id + "/__clientInfo__", _qos);
     }
     _VRPC_DEBUG << "Tracking lifetime of client: " << client_id << std::endl;
   }
@@ -585,6 +980,7 @@ class VrpcAgent {
     }
     it->second.erase({instance, klass});
     if (it->second.size() == 0) {
+      _isolated_instances.erase(it);
       _client->unsubscribe(client_id + "/__clientInfo__");
       _VRPC_DEBUG << "Stopped tracking lifetime of client: " << client_id
                   << std::endl;

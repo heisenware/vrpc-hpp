@@ -10,7 +10,8 @@
   "license": "ISC",
   "dependencies": {
     "mocha": "^9.1.3",
+    "mqtt": "^5.0.0",
     "sinon": "^11.1.2",
-    "vrpc": "^3.7.0"
+    "vrpc": "^3.21.0"
   }
 }

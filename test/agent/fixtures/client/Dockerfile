@@ -1,4 +1,5 @@
-FROM node:12.16.1-alpine
-COPY . /app
+FROM node:24-alpine
 WORKDIR /app
-RUN npm install
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY . .

@@ -14,6 +14,20 @@ services:
       - broker
     command: ["-b", "mqtt://broker:1883", "-d", "test.vrpc", "-a", "agent2"]
 
+  patient:
+    build: fixtures/agent3
+    hostname: patient
+    depends_on:
+      - broker
+    command: ["-b", "mqtt://broker:1883", "-d", "test.blocking", "-a", "patient"]
+
+  strict:
+    build: fixtures/agent3
+    hostname: strict
+    depends_on:
+      - broker
+    command: ["-b", "mqtt://broker:1883", "-d", "test.blocking", "-a", "strict", "--call-timeout", "1", "--stuck-after", "5"]
+
   broker:
     build: fixtures/mosquitto
     hostname: broker
@@ -38,6 +52,7 @@ services:
       - --
       - node_modules/.bin/mocha
       - test-cpp-agent.js
+      - test-blocking.js
       - --colors
       - --exit
       - --timeout

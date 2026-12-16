@@ -50,6 +50,7 @@ SOFTWARE.
 #include <iostream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <tuple>
@@ -498,8 +499,7 @@ class Value {
  private:  // functions
   template <typename T>
   inline const T& _get(const std::true_type&) const {
-    return static_cast<holder<
-        typename std::remove_cv<typename T::element_type>::type>*>(content)
+    return static_cast<holder<typename std::remove_cv<T>::type>*>(content)
         ->held;
   }
 
@@ -802,6 +802,11 @@ class LocalFactory {
   // Maps: class_name => names of functions that have side effects although
   // const (VRPC_SIDE_EFFECTS)
   std::unordered_map<std::string, std::set<std::string>> _side_effects;
+  // An agent creates, calls and deletes instances on one thread and announces
+  // them on another. Guards everything that changes after the bindings are
+  // registered. Never held while a bound constructor, function or destructor
+  // runs: each of them may block for as long as it likes.
+  std::mutex _mutex;
 
  public:
   template <typename Klass, typename... Args>
@@ -857,7 +862,9 @@ class LocalFactory {
 
   static std::vector<std::string> get_instances(const std::string& class_name) {
     std::vector<std::string> instances;
-    for (const auto& kv : detail::init<LocalFactory>()._shared_instances) {
+    LocalFactory& rf = detail::init<LocalFactory>();
+    std::lock_guard<std::mutex> lock(rf._mutex);
+    for (const auto& kv : rf._shared_instances) {
       if (kv.second == class_name) instances.push_back(kv.first);
     }
     return instances;
@@ -879,9 +886,10 @@ class LocalFactory {
   static std::vector<std::string> get_static_functions(
       const std::string& class_name) {
     std::vector<std::string> functions;
-    const auto& it =
-        detail::init<LocalFactory>()._function_registry.find(class_name);
-    if (it != detail::init<LocalFactory>()._function_registry.end()) {
+    LocalFactory& rf = detail::init<LocalFactory>();
+    std::lock_guard<std::mutex> lock(rf._mutex);
+    const auto it = rf._function_registry.find(class_name);
+    if (it != rf._function_registry.end()) {
       for (const auto& kv : it->second) {
         functions.push_back(kv.first);
       }
@@ -900,6 +908,7 @@ class LocalFactory {
 
   static json get_meta_data(const std::string& class_name) {
     LocalFactory& rf = detail::init<LocalFactory>();
+    std::lock_guard<std::mutex> lock(rf._mutex);
     json meta = rf._meta_data[class_name];
     const auto it = rf._side_effects.find(class_name);
     if (it != rf._side_effects.end() && meta.is_object()) {
@@ -944,17 +953,35 @@ class LocalFactory {
     function += vrpc::get_signature(json["a"]);
     _VRPC_DEBUG << "Calling function: " << function
                 << " with payload: " << json["a"] << std::endl;
-    auto it_t = detail::init<LocalFactory>()._function_registry.find(context);
-    if (it_t != detail::init<LocalFactory>()._function_registry.end()) {
-      auto it_f = it_t->second.find(function);
-      if (it_f != it_t->second.end()) {
-        it_f->second->call_function(json);
+    std::shared_ptr<Function> target;
+    {
+      LocalFactory& rf = detail::init<LocalFactory>();
+      std::lock_guard<std::mutex> lock(rf._mutex);
+      const auto it_t = rf._function_registry.find(context);
+      if (it_t == rf._function_registry.end()) {
+        json["e"] = "Could not find context: " + context;
         return;
       }
-      json["e"] = "Could not find function: " + function;
-      return;
+      const auto it_f = it_t->second.find(function);
+      if (it_f == it_t->second.end()) {
+        json["e"] = "Could not find function: " + function;
+        return;
+      }
+      target = it_f->second;
     }
-    json["e"] = "Could not find context: " + context;
+    target->call_function(json);
+  }
+
+  // Deletes every instance, shared and isolated ones. Their destructors run on
+  // the calling thread.
+  static void delete_instances() {
+    LocalFactory& rf = detail::init<LocalFactory>();
+    std::vector<std::string> ids;
+    {
+      std::lock_guard<std::mutex> lock(rf._mutex);
+      for (const auto& kv : rf._instances) ids.push_back(kv.first);
+    }
+    for (const auto& id : ids) LocalFactory::delete_instance(id);
   }
 
   static void load_bindings(const std::string& path) {
@@ -972,7 +999,7 @@ class LocalFactory {
  private:
   LocalFactory() {}
 
-  LocalFactory(const LocalFactory&) = default;
+  LocalFactory(const LocalFactory&) = delete;
 
   virtual ~LocalFactory() = default;
 
@@ -985,22 +1012,53 @@ class LocalFactory {
   }
 
   template <typename Klass, typename... Args>
+  static std::string create_instance(const std::string& class_name,
+                                     const std::string& instance_id,
+                                     const bool is_shared,
+                                     Args... args) {
+    LocalFactory& rf = detail::init<LocalFactory>();
+    {
+      std::lock_guard<std::mutex> lock(rf._mutex);
+      if (rf._instances.count(instance_id)) return instance_id;
+    }
+    // Create instance
+    auto ptr = std::shared_ptr<Klass>(new Klass(args...));
+    std::lock_guard<std::mutex> lock(rf._mutex);
+    // Keep instance alive by saving the shared_ptr
+    if (!rf._instances.insert({instance_id, Value(ptr)}).second) {
+      return instance_id;
+    }
+    // Bind member functions
+    for (auto& i : rf._class_function_registry[class_name]) {
+      auto functionCallback = i.second->clone();
+      functionCallback->bind_instance(ptr);
+      rf._function_registry[instance_id][i.first] = functionCallback;
+    }
+    if (is_shared) rf._shared_instances.insert({instance_id, class_name});
+    return instance_id;
+  }
+
+  static bool delete_instance(const std::string& instance_id) {
+    LocalFactory& rf = detail::init<LocalFactory>();
+    // Outlive the lock: the instance's destructor runs when they go
+    Value instance;
+    StringFunctionMap functions;
+    std::lock_guard<std::mutex> lock(rf._mutex);
+    const auto it = rf._instances.find(instance_id);
+    if (it == rf._instances.end()) return false;
+    instance.swap(it->second);
+    functions.swap(rf._function_registry[instance_id]);
+    rf._function_registry.erase(instance_id);
+    rf._instances.erase(it);
+    rf._shared_instances.erase(instance_id);
+    return true;
+  }
+
+  template <typename Klass, typename... Args>
   static void inject_create_isolated_function(const std::string& class_name) {
     auto func = [=](const std::string& instance_id, Args... args) {
-      LocalFactory& rf = detail::init<LocalFactory>();
-      const auto& it = rf._instances.find(instance_id);
-      if (it != rf._instances.end()) return instance_id;
-      // Create instance
-      auto ptr = std::shared_ptr<Klass>(new Klass(args...));
-      // Bind member functions
-      for (auto& i : rf._class_function_registry[class_name]) {
-        auto functionCallback = i.second->clone();
-        functionCallback->bind_instance(ptr);
-        rf._function_registry[instance_id][i.first] = functionCallback;
-      }
-      // Keep instance alive by saving the shared_ptr
-      rf._instances[instance_id] = Value(ptr);
-      return instance_id;
+      return LocalFactory::create_instance<Klass, Args...>(
+          class_name, instance_id, false, args...);
     };
     auto funcT = std::make_shared<
         ConstructorFunction<decltype(func), const std::string&, Args...>>(func);
@@ -1015,22 +1073,8 @@ class LocalFactory {
   template <typename Klass, typename... Args>
   static void inject_create_shared_function(const std::string& class_name) {
     auto func = [=](const std::string& instance_id, Args... args) {
-      LocalFactory& rf = detail::init<LocalFactory>();
-      const auto& it = rf._instances.find(instance_id);
-      if (it != rf._instances.end()) return instance_id;
-      // Create instance
-      auto ptr = std::shared_ptr<Klass>(new Klass(args...));
-      // Bind member functions
-      for (auto& i : rf._class_function_registry[class_name]) {
-        auto functionCallback = i.second->clone();
-        functionCallback->bind_instance(ptr);
-        rf._function_registry[instance_id][i.first] = functionCallback;
-      }
-      // Keep instance alive by saving the shared_ptr
-      rf._instances[instance_id] = Value(ptr);
-      // Store shared instance
-      rf._shared_instances.insert({instance_id, class_name});
-      return instance_id;
+      return LocalFactory::create_instance<Klass, Args...>(
+          class_name, instance_id, true, args...);
     };
     auto funcT = std::make_shared<
         ConstructorFunction<decltype(func), const std::string&, Args...>>(func);
@@ -1044,14 +1088,8 @@ class LocalFactory {
 
   template <typename Klass>
   static void inject_delete_function(const std::string& class_name) {
-    auto func = [=](const std::string& instance_id) {
-      LocalFactory& rf = detail::init<LocalFactory>();
-      const auto& it = rf._instances.find(instance_id);
-      if (it == rf._instances.end()) return false;
-      rf._function_registry.erase(instance_id);
-      rf._instances.erase(instance_id);
-      rf._shared_instances.erase(instance_id);
-      return true;
+    auto func = [](const std::string& instance_id) {
+      return LocalFactory::delete_instance(instance_id);
     };
     auto funcT = std::make_shared<
         ConstructorFunction<decltype(func), const std::string&>>(func);

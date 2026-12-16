@@ -14,24 +14,71 @@ remotely available.
 
 ```cpp
 struct Options {
-  std::string domain = "vrpc";
   std::string agent;
-  std::string token;
-  std::string plugin;
   std::string username;
   std::string password;
-  std::string persistence_directory;
-  std::string trust_store;
-  std::string key_store;
-  std::string private_key;
-  std::string private_key_password;
-  std::string enabled_cipher_suites;
-  std::string broker = "ssl://vrpc.io:8883";
-  bool enable_server_cert_auth = false;
+  std::string version;
+  std::string plugin;
+  std::string domain = "vrpc";
+  bool best_effort = true;
+  std::string broker = "ssl://vrpc.io:8883"; // without TLS: "tcp://vrpc.io:1883"
+
+  // see "Calls that block"
+  std::function<void()> on_worker_start;
+  std::function<void()> on_worker_stop;
+  std::chrono::milliseconds call_timeout{0};
+  std::size_t max_queued_calls = 0;
+  std::chrono::milliseconds stuck_after{0};
+  std::function<bool(const CallInfo&)> on_stuck;
 };
 ```
 
 Simple struct holding configuration options needed for `VrpcAgent` construction.
+
+## Calls that block
+
+An agent works on two threads:
+
+- The **worker** is the thread that calls `serve()`. Every bound constructor,
+  function and destructor runs here, one at a time.
+- The **MQTT thread** keeps the connection. It never runs a bound function.
+
+A function may therefore block for as long as it likes: the agent stays online,
+and the calls behind it wait. Objects that belong to a thread - COM objects of a
+single-threaded apartment, the handles of many vendor libraries - are created,
+used and released on the worker only.
+
+By default a call may take forever. These options limit that:
+
+| Option | Command line | Meaning |
+| --- | --- | --- |
+| `call_timeout` | `--call-timeout <seconds>` | A call that runs longer is answered with the error `call to 'Klass::function' timed out after N s`. C++ can not cancel it: it goes on, and its late result is dropped. Until it returns, all other calls - those waiting already included - are answered at once with an error that begins with `agent is busy` and are never executed. |
+| `max_queued_calls` | `--max-queued-calls <n>` | While this many calls are waiting, further ones are answered with an error that begins with `agent is busy`. |
+| `stuck_after` | `--stuck-after <seconds>` | A call that runs longer ends the process with exit code 70 (`VRPC_EXIT_CODE_STUCK`), without running destructors. Nothing else resets a library that does not return. Use it when a service manager (systemd, NSSM, Docker) restarts the agent. |
+| `on_stuck` | | Is called on the MQTT thread before `stuck_after` ends the process. Return `true` to keep the process; it is asked again after another `stuck_after`. |
+
+Two hooks run on the worker, e.g. for a library that is initialized per thread:
+
+| Option | Meaning |
+| --- | --- |
+| `on_worker_start` | Runs before the agent connects. An exception leaves `serve()`. |
+| `on_worker_stop` | Runs after the agent ended. All instances are deleted before, on the worker as well. |
+
+```cpp
+vrpc::VrpcAgent::Options options;
+options.on_worker_start = [] {
+  CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+};
+options.on_worker_stop = [] { CoUninitialize(); };
+options.call_timeout = std::chrono::seconds(30);
+options.stuck_after = std::chrono::minutes(5);
+
+// The command line may change them and adds the rest
+auto agent = vrpc::VrpcAgent::from_commandline(argc, argv, options);
+if (agent) agent->serve();
+```
+
+A bound function may call the callbacks it was given from any thread.
 
 ## Static functions
 
@@ -52,6 +99,14 @@ arguments of the `main` function can simply be handed over.
 
 Shared pointer to an VrpcAgent instance. Will be a null pointer in case
 of wrong commandline arguments or if the help function was triggered.
+
+* * *
+
+```cpp
+std::shared_ptr<vrpc::VrpcAgent> vrpc::VrpcAgent::from_commandline( int argc, char** argv, const Options& defaults );
+```
+
+As above. What the commandline does not say is taken from `defaults`.
 
 * * *
 
@@ -80,8 +135,8 @@ in the community edition) and if successful starts an underlying event-loop.
 
 If not successful, `serve` tries re-connecting to the broker.
 
-**NOTE**: This function is blocking, but can be continued by the signals`SIGINT`,
-`SIGTERM` or `SIGSEV`, which stops the event-loop.
+**NOTE**: This function blocks until `end` is called. The thread that calls it
+executes all calls, see "Calls that block".
 
 **Example**
 
@@ -94,3 +149,12 @@ int main(int argc, char** argv) {
   return EXIT_SUCCESS;
 }
 ```
+
+* * *
+
+```cpp
+void end();
+```
+
+Takes the agent offline and lets `serve` return, once the call that is running
+has returned. May be called from any thread, but not from a signal handler.

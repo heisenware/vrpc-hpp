@@ -36,6 +36,10 @@ vrpc-foo-agent
 vrpc-bar-agent
 test/agent/fixtures/agent1/vrpc
 test/agent/fixtures/agent2/vrpc
+test/agent/fixtures/agent3/vrpc
 
 # Node.js
 node_modules
+
+# Claude Code, one person's settings
+.claude/settings.local.json
