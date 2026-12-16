@@ -1,5 +1,5 @@
 TARGET = vrpc-bar-agent
-CPPFLAGS = -I. -pthread -fPIC -m64 -O2 -std=c++14
+CPPFLAGS = -I. -Ivrpc/boost -pthread -fPIC -m64 -O2 -std=c++14
 LDFLAGS = -pthread
 
 SRCS := $(shell find ./src -name *.cpp)

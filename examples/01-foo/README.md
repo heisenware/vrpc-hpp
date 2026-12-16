@@ -89,7 +89,7 @@ This very simple example can be compiled using a single command. Make sure you
 are sitting in the root of the example directory, then run:
 
 ```bash
-g++ -I. -pthread -o vrpc-foo-agent src/main.cpp
+g++ -std=c++14 -I. -Ivrpc/boost -pthread -o vrpc-foo-agent src/main.cpp
 ```
 
 As you can see we are telling the compiler to add the current working directory
@@ -132,7 +132,7 @@ follow the [Node.js Client](https://vrpc.io/examples/node-client) example.
 When you want to use a TLS encrypted connection you can do so by compiling:
 
 ```bash
-g++ -I. -DVRPC_USE_TLS -pthread -o vrpc-foo-agent src/main.cpp -lssl -lcrypto
+g++ -std=c++14 -I. -Ivrpc/boost -DVRPC_USE_TLS -pthread -o vrpc-foo-agent src/main.cpp -lssl -lcrypto
 ```
 
 ## Optional steps to make your communication private

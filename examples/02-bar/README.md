@@ -29,6 +29,7 @@ corresponding source file.
 
 ```cpp
 #include <functional>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -216,7 +217,7 @@ For getting this example working we quickly write a Makefile by hand, like so:
 
 ```Makefile
 TARGET = vrpc-bar-agent
-CPPFLAGS = -I. -pthread -fPIC -m64 -O3 -std=c++14
+CPPFLAGS = -I. -Ivrpc/boost -pthread -fPIC -m64 -O3 -std=c++14
 LDFLAGS = -pthread
 LDLIBS =
 
