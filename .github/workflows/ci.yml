@@ -9,3 +9,8 @@ jobs:
     steps:
       - uses: actions/checkout@master
       - run: ./test.sh
+  meta-data-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@master
+      - run: ./test/meta/test.sh

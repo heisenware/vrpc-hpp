@@ -136,6 +136,23 @@ VRPC_MEMBER_FUNCTION_X(
 return value, the function and each argument. There is no possibility to skip
 any documentation information.
 
+A const member function takes `VRPC_CONST_MEMBER_FUNCTION_X` with the same
+arguments.
+
+## Declaring what changes nothing
+
+A const member function is published as free of side effects: its meta data
+carries `"nosideeffects": true`, and a broker that reads class infos can let a
+connection call exactly such functions (VRPC protocol, section 16.3). Calling
+it must change nothing another caller, a device or storage could observe. A
+const member function that acts nonetheless - it drives a device through a
+pointer member, say - takes the declaration back for every overload:
+
+```cpp
+VRPC_VOID_MEMBER_FUNCTION_CONST(Valve, open)
+VRPC_SIDE_EFFECTS(Valve, open)
+```
+
 ## Adapting custom data types
 
 Say your existing code had a `struct`:

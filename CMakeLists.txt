@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.14)
 
 # Define the project and its version (derived from vrpc/adapter.hpp)
-project(vrpc-hpp VERSION 3.1.0 LANGUAGES CXX)
+project(vrpc-hpp VERSION 3.2.0 LANGUAGES CXX)
 
 # ==============================================================================
 # HOW TO CONSUME THIS LIBRARY (Instructions for End-Users)
@@ -10,7 +10,7 @@ project(vrpc-hpp VERSION 3.1.0 LANGUAGES CXX)
 #
 # 1. Via FetchContent (Recommended):
 #    include(FetchContent)
-#    FetchContent_Declare(vrpc GIT_REPOSITORY https://github.com/heisenware/vrpc-hpp.git GIT_TAG v3.1.0)
+#    FetchContent_Declare(vrpc GIT_REPOSITORY https://github.com/heisenware/vrpc-hpp.git GIT_TAG v3.2.0)
 #    FetchContent_MakeAvailable(vrpc)
 #    target_link_libraries(my_app PRIVATE vrpc::vrpc)
 #

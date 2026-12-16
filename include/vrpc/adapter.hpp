@@ -42,8 +42,8 @@ SOFTWARE.
 #define VRPC_ADAPTER_HPP
 
 #define VRPC_VERSION_MAJOR 3
-#define VRPC_VERSION_MINOR 1
-#define VRPC_VERSION_PATCH 3
+#define VRPC_VERSION_MINOR 2
+#define VRPC_VERSION_PATCH 0
 
 #include <cstdint>
 #include <functional>
@@ -799,6 +799,9 @@ class LocalFactory {
   SharedInstances _shared_instances;
   // Optional schema information
   MetaData _meta_data;
+  // Maps: class_name => names of functions that have side effects although
+  // const (VRPC_SIDE_EFFECTS)
+  std::unordered_map<std::string, std::set<std::string>> _side_effects;
 
  public:
   template <typename Klass, typename... Args>
@@ -897,7 +900,35 @@ class LocalFactory {
 
   static json get_meta_data(const std::string& class_name) {
     LocalFactory& rf = detail::init<LocalFactory>();
-    return rf._meta_data[class_name];
+    json meta = rf._meta_data[class_name];
+    const auto it = rf._side_effects.find(class_name);
+    if (it != rf._side_effects.end() && meta.is_object()) {
+      for (auto& entry : meta.items()) {
+        // a listed name before its first '-' is the function
+        const std::string name = entry.key().substr(0, entry.key().find('-'));
+        if (it->second.count(name)) entry.value().erase("nosideeffects");
+      }
+    }
+    return meta;
+  }
+
+  // Declares a function free of side effects (protocol, section 16.3):
+  // calling it changes nothing another caller, a device or storage could
+  // observe. A const member function is declared so by the language's own
+  // promise.
+  static void declare_nosideeffects(const std::string& class_name,
+                                    const std::string& function_name) {
+    LocalFactory& rf = detail::init<LocalFactory>();
+    rf._meta_data[class_name][function_name]["nosideeffects"] = true;
+  }
+
+  // Takes the declaration back from every overload of a const member
+  // function that acts nonetheless - on a device behind a pointer member,
+  // say (VRPC_SIDE_EFFECTS)
+  static void declare_side_effects(const std::string& class_name,
+                                   const std::string& function_name) {
+    detail::init<LocalFactory>()._side_effects[class_name].insert(
+        function_name);
   }
 
   static std::string call(const std::string& jsonString) {
@@ -1070,6 +1101,13 @@ struct RegisterCtorX {
   static const CtorXRegistrar<Klass, Args...> registerAs;
 };
 
+// Whether a member function pointer is one to a const member function
+template <typename F>
+struct is_const_member_function : std::false_type {};
+
+template <typename R, typename C, typename... A>
+struct is_const_member_function<R (C::*)(A...) const> : std::true_type {};
+
 template <class Klass, typename Func, Func f, typename Ret, typename... Args>
 struct MemberFunctionRegistrar {
   MemberFunctionRegistrar(const std::string& class_name,
@@ -1078,6 +1116,9 @@ struct MemberFunctionRegistrar {
                                          vrpc::get_signature<Args...>());
     LocalFactory::register_member_function<Klass, Func, f, Ret, Args...>(
         class_name, full_function_name);
+    if (is_const_member_function<Func>::value) {
+      LocalFactory::declare_nosideeffects(class_name, full_function_name);
+    }
   }
 };
 
@@ -1098,6 +1139,16 @@ struct MemberFunctionXRegistrar {
     }
     LocalFactory::register_meta_data(class_name, full_function_name,
                                      function_description, jp, ret.j);
+    if (is_const_member_function<Func>::value) {
+      LocalFactory::declare_nosideeffects(class_name, full_function_name);
+    }
+  }
+};
+
+struct SideEffectsRegistrar {
+  SideEffectsRegistrar(const std::string& class_name,
+                       const std::string& function_name) {
+    LocalFactory::declare_side_effects(class_name, function_name);
   }
 };
 
@@ -1176,6 +1227,15 @@ struct RegisterStaticFunctionX {
 #define VRPC_CTOR_X(...) VA_SELECT(VRPC_CTOR_X, __VA_ARGS__)
 #define VRPC_MEMBER_FUNCTION_X(...) \
   VA_SELECT(VRPC_MEMBER_FUNCTION_X, __VA_ARGS__)
+#define VRPC_CONST_MEMBER_FUNCTION_X(...) \
+  VA_SELECT(VRPC_CONST_MEMBER_FUNCTION_X, __VA_ARGS__)
+
+// A const member function that has side effects nonetheless - it acts on a
+// device behind a pointer member, say: no overload of it is declared free
+// of side effects (protocol, section 16.3)
+#define VRPC_SIDE_EFFECTS(Klass, Function)         \
+  static const vrpc::detail::SideEffectsRegistrar \
+      _vrpc_side_effects_##Klass##_##Function(#Klass, #Function);
 #define VRPC_STATIC_FUNCTION_X(...) \
   VA_SELECT(VRPC_STATIC_FUNCTION_X, __VA_ARGS__)
 
@@ -1694,7 +1754,7 @@ struct RegisterStaticFunctionX {
                           {{A1Name, A1Default, A1Desc},                        \
                            {A2Name, A2Default, A2Desc},                        \
                            {A3Name, A3Default, A3Desc},                        \
-                           {A4NAme, A4Default, A4Desc}});
+                           {A4Name, A4Default, A4Desc}});
 
 #define _VRPC_CONST_MEMBER_FUNCTION_X_21(                                     \
     Klass, Ret, RetDesc, Function, FunctionDesc, A1, A1Name, A1Default,       \
@@ -1715,7 +1775,7 @@ struct RegisterStaticFunctionX {
                           {{A1Name, A1Default, A1Desc},                       \
                            {A2Name, A2Default, A2Desc},                       \
                            {A3Name, A3Default, A3Desc},                       \
-                           {A4NAme, A4Default, A4Desc}});
+                           {A4Name, A4Default, A4Desc}});
 
 #define _VRPC_STATIC_FUNCTION_X_21(                                           \
     Klass, Ret, RetDesc, Function, FunctionDesc, A1, A1Name, A1Default,       \
@@ -1732,7 +1792,7 @@ struct RegisterStaticFunctionX {
                           {{A1Name, A1Default, A1Desc},                       \
                            {A2Name, A2Default, A2Desc},                       \
                            {A3Name, A3Default, A3Desc},                       \
-                           {A4NAme, A4Default, A4Desc}});
+                           {A4Name, A4Default, A4Desc}});
 
 #define _VRPC_VOID_MEMBER_FUNCTION_CONST_6(Klass, Function, A1, A2, A3, A4) \
   _VRPC_CONST_MEMBER_FUNCTION_7(Klass, void, Function, A1, A2, A3, A4)
@@ -1803,7 +1863,7 @@ struct RegisterStaticFunctionX {
                           {{A1Name, A1Default, A1Desc},                       \
                            {A2Name, A2Default, A2Desc},                       \
                            {A3Name, A3Default, A3Desc},                       \
-                           {A4NAme, A4Default, A4Desc},                       \
+                           {A4Name, A4Default, A4Desc},                       \
                            {A5Name, A5Default, A5Desc}});
 
 #define _VRPC_CONST_MEMBER_FUNCTION_X_25(                                     \
@@ -1825,7 +1885,7 @@ struct RegisterStaticFunctionX {
                           {{A1Name, A1Default, A1Desc},                       \
                            {A2Name, A2Default, A2Desc},                       \
                            {A3Name, A3Default, A3Desc},                       \
-                           {A4NAme, A4Default, A4Desc},                       \
+                           {A4Name, A4Default, A4Desc},                       \
                            {A5Name, A5Default, A5Desc}});
 
 #define _VRPC_STATIC_FUNCTION_X_25(                                            \
@@ -1843,7 +1903,7 @@ struct RegisterStaticFunctionX {
                           {{A1Name, A1Default, A1Desc},                        \
                            {A2Name, A2Default, A2Desc},                        \
                            {A3Name, A3Default, A3Desc},                        \
-                           {A4NAme, A4Default, A4Desc},                        \
+                           {A4Name, A4Default, A4Desc},                        \
                            {A5Name, A5Default, A5Desc}});
 
 #define _VRPC_VOID_MEMBER_FUNCTION_CONST_7(Klass, Function, A1, A2, A3, A4, \
@@ -1918,7 +1978,7 @@ struct RegisterStaticFunctionX {
                           {{A1Name, A1Default, A1Desc},                       \
                            {A2Name, A2Default, A2Desc},                       \
                            {A3Name, A3Default, A3Desc},                       \
-                           {A4NAme, A4Default, A4Desc},                       \
+                           {A4Name, A4Default, A4Desc},                       \
                            {A5Name, A5Default, A5Desc},                       \
                            {A6Name, A6Default, A6Desc}});
 
@@ -1942,7 +2002,7 @@ struct RegisterStaticFunctionX {
                           {{A1Name, A1Default, A1Desc},                       \
                            {A2Name, A2Default, A2Desc},                       \
                            {A3Name, A3Default, A3Desc},                       \
-                           {A4NAme, A4Default, A4Desc},                       \
+                           {A4Name, A4Default, A4Desc},                       \
                            {A5Name, A5Default, A5Desc},                       \
                            {A6Name, A6Default, A6Desc}});
 
@@ -1963,7 +2023,7 @@ struct RegisterStaticFunctionX {
                           {{A1Name, A1Default, A1Desc},                        \
                            {A2Name, A2Default, A2Desc},                        \
                            {A3Name, A3Default, A3Desc},                        \
-                           {A4NAme, A4Default, A4Desc},                        \
+                           {A4Name, A4Default, A4Desc},                        \
                            {A5Name, A5Default, A5Desc},                        \
                            {A6Name, A6Default, A6Desc}});
 
