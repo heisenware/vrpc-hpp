@@ -340,7 +340,7 @@ class Connection {
       a: args,
       i: id,
       s: this.id,
-      v: 3,
+      v: 4,
       ...more
     })
     const key = JSON.stringify(id)

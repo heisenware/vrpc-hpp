@@ -95,7 +95,8 @@ auto agent = vrpc::VrpcAgent::from_commandline(argc, argv, options);
 if (agent) agent->serve();
 ```
 
-A bound function may call the callbacks it was given from any thread.
+A bound function may call the callbacks and listeners it was given from any
+thread. Once their instance is deleted they are silent.
 
 ## Static functions
 

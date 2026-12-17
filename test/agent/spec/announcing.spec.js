@@ -47,7 +47,7 @@ describe('An agent announces', () => {
         status: 'online',
         hostname: os.hostname(),
         version: '1.2.3',
-        v: 3
+        v: 4
       })
       assert.ok(later.on(`${agent.topic}/__agentInfo__`)[0].retain)
     })
@@ -93,12 +93,13 @@ describe('An agent announces', () => {
       const info = await later.classInfo(agent, 'Counter')
       assert.ok(later.on(`${agent.topic}/Counter/__classInfoConcise__`)[0].retain)
       assert.equal(info.className, 'Counter')
-      assert.equal(info.v, 3)
+      assert.equal(info.v, 4)
       assert.equal(info.meta, undefined)
       assert.deepEqual(info.memberFunctions.sort(), [
         'add-number',
         'increment',
         'later-string:number',
+        'listeners',
         'on-string:string',
         'onValue-string',
         'value'
@@ -113,7 +114,7 @@ describe('An agent announces', () => {
         'countdown-string:number',
         'next-number'
       ])
-      for (const className of ['Device', 'Echo', 'Process']) {
+      for (const className of ['Device', 'Echo', 'Process', 'Thermometer']) {
         await later.classInfo(agent, className)
       }
     })
@@ -162,7 +163,24 @@ describe('An agent announces', () => {
       false
     )
     const declared = Object.keys(meta).filter(name => meta[name].nosideeffects)
-    assert.deepEqual(declared.sort(), ['later-string:number', 'value'])
+    assert.deepEqual(declared.sort(), [
+      'later-string:number',
+      'listeners',
+      'value'
+    ])
+  })
+
+  it('which functions have events (CL-8)', async () => {
+    const { meta } = await connection.classInfo(
+      agent,
+      'Thermometer',
+      undefined,
+      false
+    )
+    assert.deepEqual(meta['onValue-string'].ret, {
+      type: 'Registration',
+      description: ''
+    })
   })
 
   it('an instance the program made itself, and serves it', async () => {
@@ -178,7 +196,7 @@ describe('An agent announces', () => {
     status: 'offline',
     hostname: os.hostname(),
     version: '1.2.3',
-    v: 3
+    v: 4
   }
 
   it('that it is offline when it ends', async () => {

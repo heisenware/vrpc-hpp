@@ -5,10 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
 
-## [3.2.0] - Dec 16 2026
+## [3.2.0] - unreleased
+
+This version speaks protocol 4 of VRPC, as vrpc-js does since 3.15.0. Clients of protocol 3 keep working with it, vrpc-js before 3.7 except for its events.
 
 ### Added
 
+- **An event function is called once, however many clients listen**: each client used to add a listener of its own, that was called forever, also when the client was long gone. Now one listener serves all, and the subscriptions of a client go with it.
+- **`vrpc::Registration`** (`<vrpc/registration.hpp>`): what an event function may return to let go of its listener when nobody listens any more, and to greet those who begin to. See "Events" in docs/adapter.md.
+- **Subscriptions survive**: clients of protocol 4 renew them when the agent was restarted, and hear of every event once.
+- **Registrations can be listed and ended** by clients, and everybody who listened is told.
 - **A const member function declares that calling it changes nothing**: its meta data carries `"nosideeffects": true` (VRPC protocol, section 16.3), by the language's own promise - `VRPC_CONST_MEMBER_FUNCTION`, `VRPC_VOID_MEMBER_FUNCTION_CONST` and the documented variant alike. An overload of the same signature that is not const takes the declaration back. A broker that reads class infos can then let a connection call exactly such functions.
 - **`VRPC_CONST_MEMBER_FUNCTION_X`**: a const member function with documentation. The variants existed inside the header, but no public macro reached them.
 - **`VRPC_SIDE_EFFECTS(Klass, Function)`**: for a const member function that acts nonetheless - on a device behind a pointer member, say - no overload of the name is declared.
@@ -30,6 +36,9 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 - **An instance can not be named like a class** (protocol, TOP-4), and not with `/`, `+`, `#`, `*` or a control character: creating it is answered with an error. Deleting an instance that was named like a class made the class unreachable until the agent was restarted.
 - **Answers carry the result or the error, the request's id and the protocol version, nothing else**. They repeated the whole request, arguments included, and the same went for callbacks and events. An error is an object `{ message }` instead of a text, as JavaScript agents send it since long. The answer of a function that returns nothing has no result instead of `null`.
 - **Only clients of its own domain are answered**, and an event has to lie below the connection id of who asks for it (protocol, MSG-2 and EV-1): a request could make an agent publish anywhere. All versions of vrpc-js and vrpc-py comply, vrpc-js before 3.7 except for its events.
+- **A function that calls its listener right away reaches the first client only**, as it is not called again for the others. Return a `vrpc::Registration` with a greeting instead.
+- **Functions named like a remover are not called with a listener of a client**: `off`, `removeListener`, `off<Name>` and `removeAllListeners` withdraw the client's own subscriptions.
+- **An overload for a text and one for a callback are told apart** by the argument.
 - **The names of domain and agent are checked**: `/`, `+`, `#`, `*` and control characters are refused.
 - **A broker needs its scheme**, also with a port: `localhost:1883` connected to another host than `localhost`.
 
@@ -49,6 +58,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 - Class infos are published when something changed, and not for every create and delete.
 - **A function that an instance does not have was not answered**, its caller waited for nothing. An error that says the arguments do not fit names those that do.
 - **A callback called by several threads at once** could mix up its arguments.
+- **Callbacks of a deleted instance** went on when somebody else had kept them.
 - The agent's info told its version only while it was online.
 - **A malformed message ended the agent**: it is ignored with a warning now.
 - **Instances could not be reached after a reconnect**: the agent subscribed the topics of static functions again, but not those of existing instances.

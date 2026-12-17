@@ -4,7 +4,7 @@
 const assert = require('assert').strict
 const os = require('os')
 const { VrpcClient } = require('vrpc')
-const { Agent, Broker, until } = require('../harness')
+const { Agent, Broker, until, wait } = require('../harness')
 
 // The reference client (vrpc-js) with agents of this library
 describe('The JavaScript client', () => {
@@ -24,7 +24,7 @@ describe('The JavaScript client', () => {
     }
     await client.connect()
     const isThere = agent =>
-      client.getAvailableClasses({ agent: agent.name }).length === 5
+      client.getAvailableClasses({ agent: agent.name }).length === 6
     await until(() => isThere(first) && isThere(second), 'both agents')
   })
   after(async () => {
@@ -58,6 +58,7 @@ describe('The JavaScript client', () => {
         'Device',
         'Echo',
         'Process',
+        'Thermometer',
         'Tools'
       ])
     }
@@ -183,6 +184,119 @@ describe('The JavaScript client', () => {
     assert.deepEqual(values, [6, 7])
     assert.deepEqual(named, [6, 7])
   })
+
+  it('shares a listener, and ends it with the last one', async () => {
+    const where = { agent: first.name, className: 'Thermometer' }
+    const mine = await client.create({ ...where, instance: 'shared' })
+    await mine.set(21)
+    const other = new VrpcClient({ broker: broker.url, domain })
+    await other.connect()
+    const theirs = await other.getInstance('shared', where)
+    const heard = { one: [], two: [], other: [] }
+    const one = value => heard.one.push(value)
+    const two = value => heard.two.push(value)
+    await mine.onValue(one)
+    await mine.onValue(two)
+    await theirs.onValue(value => heard.other.push(value))
+    assert.equal(await mine.listeners(), 1)
+    await mine.set(22)
+    await until(() => heard.other.length === 2, 'the greeting and the event')
+    assert.deepEqual(heard, { one: [21, 22], two: [21, 22], other: [21, 22] })
+
+    await client.unsubscribe(one)
+    await other.end()
+    await mine.set(23)
+    await until(() => heard.two.length === 3, 'the event')
+    assert.deepEqual(heard.one, [21, 22])
+    assert.equal(await mine.listeners(), 1)
+    await client.unsubscribe(two)
+    await until(async () => (await mine.listeners()) === 0, 'the release')
+  })
+
+  it('lists registrations, ends them, and hears of it', async () => {
+    const where = {
+      agent: first.name,
+      className: 'Thermometer',
+      instance: 'ending'
+    }
+    const thermometer = await client.create(where)
+    const ended = []
+    client.on('ended', (id, reason, by) => ended.push({ reason, by }))
+    await thermometer.onValue(() => {})
+    const [registration] = await client.getRegistrations(where)
+    assert.equal(registration.function, 'onValue')
+    assert.equal(registration.state, 'live')
+    assert.equal(registration.subscriptions.length, 1)
+    assert.equal(
+      await client.endRegistration({
+        ...where,
+        functionName: 'onValue',
+        by: 'the test'
+      }),
+      true
+    )
+    await until(() => ended.length, 'the notice')
+    assert.deepEqual(ended, [{ reason: 'ended', by: 'the test' }])
+    assert.equal(await thermometer.listeners(), 0)
+    assert.deepEqual(await client.getRegistrations(where), [])
+  })
+
+  it('hears of every event once, whatever happens in between', async () => {
+    const stormy = await Broker.start()
+    const domain = 'test.storm'
+    const env = { TEST_INSTANCE: 'x' }
+    let agent = new Agent(stormy, [], { domain, env })
+    const args = ['-a', agent.name]
+    const loyal = new VrpcClient({ broker: stormy.url, domain, timeout: 5000 })
+    const events = []
+    for (const event of ['lost', 'healed']) {
+      loyal.on(event, () => events.push(event))
+    }
+    await loyal.connect()
+    const where = { agent: agent.name }
+    const heard = { Counter: [], Thermometer: [] }
+    const counter = await loyal.getInstance('x', {
+      ...where,
+      className: 'Counter'
+    })
+    const thermometer = await loyal.getInstance('t-x', {
+      ...where,
+      className: 'Thermometer'
+    })
+    await counter.onValue(value => heard.Counter.push(value))
+    await thermometer.onValue(value => heard.Thermometer.push(value))
+    const hearsOnce = async value => {
+      // back once both answer
+      await until(
+        () => thermometer.listeners().then(n => n === 1, () => false),
+        'the subscription',
+        20000
+      )
+      heard.Counter = []
+      heard.Thermometer = []
+      const next = await counter.increment()
+      await thermometer.set(value)
+      await until(() => heard.Counter.length && heard.Thermometer.length, 'both')
+      await wait(100)
+      assert.deepEqual(heard, { Counter: [next], Thermometer: [value] })
+      assert.equal(await counter.listeners(), 1)
+      assert.equal(await thermometer.listeners(), 1)
+    }
+    await hearsOnce(1)
+    // the broker is gone for a while, with both connections
+    await stormy.kill()
+    await stormy.start()
+    await hearsOnce(2)
+    // the agent starts anew, and knows nothing of anybody
+    await agent.kill()
+    await until(() => events.includes('lost'), 'the loss')
+    agent = new Agent(stormy, args, { domain, env })
+    await until(() => events.includes('healed'), 'the subscriptions to return')
+    await hearsOnce(3)
+    await loyal.end()
+    await agent.kill()
+    await stormy.end()
+  }).timeout(60000)
 
   it('receives errors', async () => {
     const where = { agent: first.name, className: 'Counter' }

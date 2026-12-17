@@ -65,6 +65,7 @@ VRPC_CALLBACK(<args>)
 
 Use this macro if an argument of a function you bind reflects a callback.
 The provided arguments must match the expected signature of the callback.
+Functions that call back again and again are described in "Events" below.
 
 ### 5. Custom Types
 
@@ -187,6 +188,79 @@ pointer member, say - takes the declaration back for every overload:
 VRPC_VOID_MEMBER_FUNCTION_CONST(Valve, open)
 VRPC_SIDE_EFFECTS(Valve, open)
 ```
+
+## Events
+
+An event function takes a listener and calls it again and again. Name it `on`
+followed by a capital letter, as clients recognize it by that:
+
+```cpp
+void onValue(const std::function<void(int)>& listener) {
+  _listeners.push_back(listener);
+}
+```
+
+```cpp
+VRPC_MEMBER_FUNCTION(Thermometer, void, onValue, VRPC_CALLBACK(int))
+```
+
+However many clients listen, the function is called **once** for the same
+arguments. Its listener passes every event on to all of them. Your object never
+sees who they are, and needs to do nothing when one of them leaves.
+
+### When nobody listens any more
+
+Nothing tells the function above to remove its listener. So the listener stays,
+silent, and serves whoever comes next. That is fine for most classes. It is not
+when
+
+- your object does work for its listeners, e.g. polls a device,
+- or there are many different arguments, as in `onAlarm(limit, listener)`: one
+  listener stays behind for each of them.
+
+Then return how to undo the call:
+
+```cpp
+#include <vrpc/registration.hpp>  // needs nothing else of VRPC
+
+vrpc::Registration onValue(const std::function<void(int)>& listener) {
+  const int id = _next++;
+  _listeners[id] = listener;
+  return vrpc::Registration([this, id] { _listeners.erase(id); });
+}
+```
+
+```cpp
+VRPC_MEMBER_FUNCTION(Thermometer, vrpc::Registration, onValue, VRPC_CALLBACK(int))
+```
+
+The function runs when the last client has left, or before the instance is
+deleted. It runs like every bound function on the thread that calls `serve()`.
+If another thread of yours calls the listeners, guard them. A function that
+returns a `vrpc::Registration` is recognized by its meta data, too, whatever its
+name.
+
+If you can not change the class, wrap it in one of your own and bind that.
+
+### Greeting those who come later
+
+Since the function is called once, only the first client hears what it tells its
+listener right away. If everybody is to know the current value at once, add a
+greeting:
+
+```cpp
+return vrpc::Registration(
+    [this, id] { _listeners.erase(id); },
+    [this, listener] { listener(_value); });  // instead of calling it above
+```
+
+It runs for every client that begins to listen, the first one included. What it
+calls the listener with before it returns reaches that client only.
+
+### Ending it for everybody
+
+A client may list and end registrations (in JavaScript `getRegistrations()` and
+`endRegistration()`). Everybody who listened is told.
 
 ## Adapting custom data types
 

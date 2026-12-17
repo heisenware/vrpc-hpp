@@ -4,6 +4,7 @@
 #include <vrpc/agent.hpp>
 
 #include <cstdlib>
+#include <map>
 #include <stdexcept>
 
 struct Reading {
@@ -29,6 +30,7 @@ class Counter {
   }
   int add(int amount) { return _value += amount; }
   int value() const { return _value; }
+  int listeners() const { return static_cast<int>(_listeners.size()); }
 
   // Calls back with every change
   void onValue(const std::function<void(int)>& listener) {
@@ -84,6 +86,28 @@ class Device {
   }
 };
 
+// Lets go of its listeners, unlike a Counter
+class Thermometer {
+ public:
+  Thermometer() = default;
+  vrpc::Registration onValue(const std::function<void(int)>& listener) {
+    const int id = _next++;
+    _listeners[id] = listener;
+    return vrpc::Registration([this, id] { _listeners.erase(id); },
+                              [this, listener] { listener(_value); });
+  }
+  void set(int value) {
+    _value = value;
+    for (const auto& kv : _listeners) kv.second(value);
+  }
+  int listeners() const { return static_cast<int>(_listeners.size()); }
+
+ private:
+  int _next = 0;
+  int _value = 0;
+  std::map<int, std::function<void(int)>> _listeners;
+};
+
 // Has nothing to create
 class Tools {
  public:
@@ -97,7 +121,12 @@ class Process {
   int unused() { return 0; }
   // What a program does with instances without being asked by a client
   static void change(const std::string& function, const std::string& name) {
-    vrpc::json call{{"c", "Counter"}, {"f", function}};
+    change_of("Counter", function, name);
+  }
+  static void change_of(const std::string& class_name,
+                        const std::string& function,
+                        const std::string& name) {
+    vrpc::json call{{"c", class_name}, {"f", function}};
     call["a"] = vrpc::json::array({name});
     vrpc::LocalFactory::call(call);
   }
@@ -118,6 +147,7 @@ VRPC_MEMBER_FUNCTION_X(Counter,
                        int, "amount", 1, "how much")
 // clang-format on
 VRPC_CONST_MEMBER_FUNCTION(Counter, int, value)
+VRPC_CONST_MEMBER_FUNCTION(Counter, int, listeners)
 VRPC_MEMBER_FUNCTION(Counter, void, onValue, VRPC_CALLBACK(int))
 VRPC_MEMBER_FUNCTION(Counter, void, on, const std::string&, VRPC_CALLBACK(int))
 VRPC_CONST_MEMBER_FUNCTION(Counter, void, later, VRPC_CALLBACK(int), int)
@@ -141,6 +171,11 @@ VRPC_CONST_MEMBER_FUNCTION(Device,
                            VRPC_CALLBACK(const std::string&),
                            bool)
 
+VRPC_CTOR(Thermometer)
+VRPC_MEMBER_FUNCTION(Thermometer, Registration, onValue, VRPC_CALLBACK(int))
+VRPC_MEMBER_FUNCTION(Thermometer, void, set, int)
+VRPC_CONST_MEMBER_FUNCTION(Thermometer, int, listeners)
+
 VRPC_STATIC_FUNCTION(Tools, int, twice, int)
 
 VRPC_CTOR(Process)
@@ -154,7 +189,8 @@ VRPC_STATIC_FUNCTION(Process,
 }  // namespace vrpc
 
 // What only a program can set is switched on by the environment:
-//   TEST_INSTANCE=<name>  makes a Counter of that name before it connects
+//   TEST_INSTANCE=<name>  makes a Counter of that name before it connects, and
+//                         a Thermometer named t-<name>
 //   TEST_KEEP_STUCK=1     goes on when a call is stuck
 int main(int argc, char** argv) {
   vrpc::VrpcAgent::Options options;
@@ -162,6 +198,8 @@ int main(int argc, char** argv) {
   if (instance) {
     options.on_worker_start = [instance] {
       Process::change("__createShared__", instance);
+      Process::change_of("Thermometer", "__createShared__",
+                         std::string("t-") + instance);
     };
   }
   if (std::getenv("TEST_KEEP_STUCK")) {

@@ -29,7 +29,7 @@
 
 using namespace std::chrono_literals;
 
-#define VRPC_PROTOCOL_VERSION 3
+#define VRPC_PROTOCOL_VERSION 4
 
 // What the process exits with when a call is stuck (Options::stuck_after)
 #define VRPC_EXIT_CODE_STUCK 70
@@ -70,14 +70,10 @@ class VrpcAgent {
 
   struct Call;
 
-  // What a connection has here and leaves behind when it goes: isolated
-  // instances, and calls that are about to create one
-  struct Holding {
-    std::set<std::string> instances;
-    std::set<const Call*> creating;
-  };
-  // By connection. The presence of all of them is watched.
-  std::unordered_map<std::string, Holding> _holdings;
+  // Connections whose presence is watched, because they leave something behind
+  // when they go: subscriptions or isolated instances. With the calls that are
+  // about to add some.
+  std::unordered_map<std::string, std::set<const Call*>> _watched;
 
   // Calls the worker did not start yet, and the one it runs
   std::deque<std::shared_ptr<Call>> _waiting;
@@ -118,9 +114,9 @@ class VrpcAgent {
   std::chrono::milliseconds _stuck_after;
 
  public:
-  // Describes a call to Options::on_stuck. When the instances of a connection
-  // that left are deleted, the instance is the id of the connection and there
-  // is no class.
+  // Describes a call to Options::on_stuck. When a connection left and what it
+  // had here is released, the instance is the id of the connection and there is
+  // no class.
   struct CallInfo {
     std::string class_name;
     std::string instance;  // "__static__" for a static function
@@ -276,7 +272,8 @@ class VrpcAgent {
         on_message(topic, std::string(contents));
       } catch (const std::exception& e) {
         // Anybody may send anything, that must not end the agent
-        warn("ignored a malformed message on " + topic + ": " + e.what());
+        detail::warn("ignored a malformed message on " + topic + ": " +
+                     e.what());
       }
       return true;
     });
@@ -361,8 +358,8 @@ class VrpcAgent {
 
     json request;  // gets the result, the worker's while it runs
     json answer;   // all but the result, which may come ahead of it
-    // Empty when the agent itself deletes what a connection left behind, whose
-    // id is in place of the instance then
+    // Empty when the agent itself releases what a connection left behind,
+    // whose id is in place of the instance then
     std::string sender;
     std::string klass;
     std::string instance;
@@ -436,11 +433,14 @@ class VrpcAgent {
   // there for what it was called with
   void on_callback(const json& j) {
     const std::string id = j.at("i").get<std::string>();
-    const bool is_event = is_subscription(id);
+    const bool is_event = detail::is_subscription(id);
     const std::string topic = is_event ? id.substr(5) : j.value("s", "");
     // A program that calls the adapter itself may have left out the sender
     if (!detail::is_topic(topic)) return;
-    json message{{"a", j.at("a")}, {"i", id}, {"v", VRPC_PROTOCOL_VERSION}};
+    // Either what it is called with, or why there is nothing more to come
+    const char* const content = j.contains("end") ? "end" : "a";
+    json message{
+        {content, j.at(content)}, {"i", id}, {"v", VRPC_PROTOCOL_VERSION}};
     std::string payload;
     try {
       payload = message.dump();
@@ -448,12 +448,11 @@ class VrpcAgent {
       const std::string error = std::string("The arguments of this ") +
                                 (is_event ? "event" : "callback") +
                                 " cannot be encoded as JSON: " + e.what();
-      warn(error);
-      // Who speaks an older version would take the notice for a callback
-      // without arguments (protocol, CALL-10 and EV-22)
-      const auto v = j.find("v");
-      if (v == j.end() || !v->is_number() || v->get<double>() < 4) return;
-      message.erase("a");
+      detail::warn(error);
+      // An older client would take the notice for a callback without arguments
+      // (protocol, CALL-10 and EV-22)
+      if (!detail::speaks_4(j.value("v", json()))) return;
+      message.erase(content);
       message["e"] = {{"message", error}};
       payload = message.dump();
     }
@@ -465,10 +464,6 @@ class VrpcAgent {
     boost::asio::dispatch(_ioc, [this, topic, payload]() {
       _client->publish(topic, payload, _qos);
     });
-  }
-
-  static void warn(const std::string& message) {
-    std::cerr << "[WARNING] " + message + "\n" << std::flush;
   }
 
   static std::string in_seconds(const std::chrono::milliseconds& duration) {
@@ -494,8 +489,8 @@ class VrpcAgent {
     for (const auto& instance : LocalFactory::get_all_instances()) {
       subscribe(get_topic(instance));
     }
-    for (const auto& holding : _holdings) {
-      subscribe(get_presence_topic(holding.first));
+    for (const auto& connection : _watched) {
+      subscribe(get_presence_topic(connection.first));
     }
     announce();
   }
@@ -546,10 +541,19 @@ class VrpcAgent {
     // set function
     j["f"] = call->function;
 
+    if (call->function == "__present__" && call->instance == "__static__") {
+      // How clients of vrpc-js 3.19.0 show that they are there (AG-14)
+      json answer = call->answer;
+      answer["r"] = true;
+      publish(call->sender, answer.dump());
+      return;
+    }
     if (has_foreign_subscription(j, call->sender)) {
       refuse(call,
              "A subscription id must name a topic under its sender's "
              "connection id");
+    } else if (!is_refusable(*call)) {
+      enqueue(call);
     } else if (_current && _current->is_overdue) {
       refuse(call, "agent is busy: call to '" + _current->name() +
                        "' is running for " +
@@ -560,8 +564,8 @@ class VrpcAgent {
                        " calls are waiting already");
     } else {
       // Its sender may leave while it waits
-      if (call->function == "__createIsolated__") {
-        watch(call->sender).creating.insert(call.get());
+      if (call->function == "__createIsolated__" || has_subscription(j)) {
+        watch(call);
       }
       enqueue(call);
     }
@@ -580,68 +584,59 @@ class VrpcAgent {
            detail::is_topic_level(id) && id != "__agentInfo__";
   }
 
-  static bool is_subscription(const std::string& argument) {
-    return argument.compare(0, 5, "__e__") == 0;
+  static bool has_subscription(const json& request) {
+    const auto args = request.find("a");
+    return args != request.end() && args->is_array() &&
+           detail::Events::is_declaration(*args);
+  }
+
+  // A client that withdraws its subscriptions has forgotten them already, and
+  // those are no more work but less
+  static bool is_refusable(const Call& call) {
+    return call.function != "__unsubscribe__";
   }
 
   // A subscription's id names its topic, one level below its sender (EV-1)
   static bool has_foreign_subscription(const json& request,
                                        const std::string& sender) {
-    const auto args = request.find("a");
-    if (args == request.end() || !args->is_array()) return false;
+    if (!has_subscription(request)) return false;
     const std::string prefix = "__e__" + sender + "/";
-    for (const auto& arg : *args) {
-      if (!arg.is_string()) continue;
+    for (const auto& arg : request["a"]) {
+      if (!detail::is_subscription(arg)) continue;
       const std::string& id = arg.get_ref<const std::string&>();
-      if (is_subscription(id) &&
-          (id.compare(0, prefix.size(), prefix) != 0 ||
-           !detail::is_topic_level(id.substr(prefix.size())))) {
+      if (!detail::starts_with(id, prefix) ||
+          !detail::is_topic_level(id.substr(prefix.size()))) {
         return true;
       }
     }
     return false;
   }
 
-  Holding& watch(const std::string& connection) {
-    const auto entry = _holdings.emplace(connection, Holding());
+  void watch(const CallPtr& call) {
+    const auto entry = _watched.emplace(call->sender, std::set<const Call*>());
+    entry.first->second.insert(call.get());
     if (entry.second && _client->connected()) {
-      subscribe(get_presence_topic(connection));
+      subscribe(get_presence_topic(call->sender));
     }
-    return entry.first->second;
   }
 
-  void unwatch_if_idle(const std::string& connection) {
-    const auto it = _holdings.find(connection);
-    if (it == _holdings.end() || !it->second.instances.empty() ||
-        !it->second.creating.empty()) {
+  // The call is done. Stops watching a connection that has nothing here.
+  void settle(const Call& call) {
+    const auto it = _watched.find(call.sender);
+    if (it == _watched.end()) return;
+    it->second.erase(&call);
+    if (!it->second.empty() || LocalFactory::holds_anything(call.sender)) {
       return;
     }
-    _holdings.erase(it);
+    _watched.erase(it);
     if (_client->connected()) {
-      _client->unsubscribe(get_presence_topic(connection));
+      _client->unsubscribe(get_presence_topic(call.sender));
     }
-  }
-
-  // The call creates nothing any more
-  void settle(const Call& call) {
-    const auto it = _holdings.find(call.sender);
-    if (it == _holdings.end()) return;
-    it->second.creating.erase(&call);
-    unwatch_if_idle(call.sender);
   }
 
   // An instance came or went. What happens while there is no connection is
   // made up for once there is one.
   void on_instance(const LocalFactory::InstanceInfo& instance, bool is_there) {
-    if (!instance.owner.empty()) {
-      if (is_there) {
-        watch(instance.owner).instances.insert(instance.name);
-      } else {
-        const auto it = _holdings.find(instance.owner);
-        if (it != _holdings.end()) it->second.instances.erase(instance.name);
-        unwatch_if_idle(instance.owner);
-      }
-    }
     if (!_client->connected()) return;
     if (is_there) {
       subscribe(get_topic(instance));
@@ -654,7 +649,7 @@ class VrpcAgent {
   }
 
   void on_client_offline(const std::string& client) {
-    if (_holdings.erase(client) == 0) return;
+    if (_watched.erase(client) == 0) return;
     _client->unsubscribe(get_presence_topic(client));
     // Destructors belong on the worker, too. There this comes after the calls
     // that the client sent before.
@@ -679,7 +674,7 @@ class VrpcAgent {
     json& j = call->request;
     try {
       if (call->sender.empty()) {
-        LocalFactory::delete_instances_of(call->instance);
+        LocalFactory::release_connection(call->instance);
       } else {
         LocalFactory::call(j);
       }
@@ -748,8 +743,9 @@ class VrpcAgent {
     _stuck_timer.cancel();
     settle(*call);
     if (call->is_overdue) {
-      warn("call to '" + call->name() + "' returned after " +
-           in_seconds(since(call->started)) + ", nobody waits for it any more");
+      detail::warn("call to '" + call->name() + "' returned after " +
+                   in_seconds(since(call->started)) +
+                   ", nobody waits for it any more");
     } else if (!call->sender.empty()) {
       publish(call->sender, answer);
     }
@@ -760,14 +756,14 @@ class VrpcAgent {
     const std::string message = "call to '" + call->name() +
                                 "' timed out after " +
                                 in_seconds(_call_timeout);
-    warn(message);
+    detail::warn(message);
     if (!call->sender.empty()) answer_error(*call, message);
     // Nobody knows when the calls behind it get their turn
     std::deque<CallPtr> waiting;
     waiting.swap(_waiting);
     for (const auto& other : waiting) {
       int expected = Call::waiting;
-      if (other->sender.empty()) {
+      if (other->sender.empty() || !is_refusable(*other)) {
         _waiting.push_back(other);
       } else if (other->state.compare_exchange_strong(expected,
                                                       Call::refused)) {
@@ -781,7 +777,7 @@ class VrpcAgent {
 
   void refuse(const CallPtr& call, const std::string& reason) {
     settle(*call);
-    warn("refused call to '" + call->name() + "', " + reason);
+    detail::warn("refused call to '" + call->name() + "', " + reason);
     answer_error(*call, reason);
   }
 
@@ -794,22 +790,22 @@ class VrpcAgent {
       if (ec || _current != call) return;
       const CallInfo info{call->klass, call->instance, call->function,
                           since(call->started)};
-      warn("call to '" + call->name() + "' is stuck, it is running for " +
-           in_seconds(info.running));
+      detail::warn("call to '" + call->name() +
+                   "' is stuck, it is running for " + in_seconds(info.running));
       bool is_kept = false;
       try {
         is_kept = _on_stuck && _on_stuck(info);
       } catch (const std::exception& e) {
-        warn(std::string("on_stuck failed: ") + e.what());
+        detail::warn(std::string("on_stuck failed: ") + e.what());
       } catch (...) {
-        warn("on_stuck failed");
+        detail::warn("on_stuck failed");
       }
       if (is_kept) {
         _stuck_timer.expires_after(_stuck_after);
         wait_for_stuck(call);
         return;
       }
-      warn("ending the process");
+      detail::warn("ending the process");
       publish_agent_info("offline");
       VrpcAgent::exit_now(VRPC_EXIT_CODE_STUCK);
     });
@@ -997,6 +993,12 @@ class VrpcAgent {
 
   std::vector<std::string> generate_topics() const {
     std::vector<std::string> topics;
+    // What clients ask about subscriptions on any class, whether it exists or
+    // not (protocol, AG-2)
+    for (const auto& function :
+         {"__unsubscribe__", "__registrations__", "__end__", "__present__"}) {
+      topics.push_back(_domain + "/" + _agent + "/+/__static__/" + function);
+    }
     // Register all static functions
     const auto& classes = LocalFactory::get_classes();
     for (const auto& klass : classes) {

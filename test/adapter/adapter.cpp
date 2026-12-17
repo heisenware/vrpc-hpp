@@ -83,6 +83,10 @@ class Overloaded {
   std::string f(int, int) { return "two numbers"; }
   static std::string number(double) { return "double"; }
   static std::string number(int) { return "int"; }
+  static std::string heard(const std::string&) { return "a text"; }
+  static std::string heard(const std::function<void()>&) {
+    return "a callback";
+  }
   static std::string whole(int) { return "int"; }
   static std::string whole(unsigned) { return "unsigned"; }
   static std::string list(const std::vector<int>&) { return "numbers"; }
@@ -232,6 +236,8 @@ VRPC_MEMBER_FUNCTION(Overloaded, std::string, f, const Reading&)
 VRPC_MEMBER_FUNCTION(Overloaded, std::string, f, int, int)
 VRPC_STATIC_FUNCTION(Overloaded, std::string, number, double)
 VRPC_STATIC_FUNCTION(Overloaded, std::string, number, int)
+VRPC_STATIC_FUNCTION(Overloaded, std::string, heard, VRPC_CALLBACK())
+VRPC_STATIC_FUNCTION(Overloaded, std::string, heard, const std::string&)
 VRPC_STATIC_FUNCTION(Overloaded, std::string, whole, int)
 VRPC_STATIC_FUNCTION(Overloaded, std::string, whole, unsigned)
 VRPC_STATIC_FUNCTION(Overloaded, std::string, list, const std::vector<int>&)
@@ -525,6 +531,11 @@ TEST_CASE("overloads for int and double do not replace each other") {
 TEST_CASE("among overloads that fit alike the last one is called") {
   CHECK(call("Overloaded", "whole", args(1)) == result("unsigned"));
   CHECK(call("Overloaded", "whole", args(-1)) == result("int"));
+}
+
+TEST_CASE("a text is no callback, and the id of a callback no text") {
+  CHECK(call("Overloaded", "heard", args("x")) == result("a text"));
+  CHECK(call("Overloaded", "heard", args("__f__1")) == result("a callback"));
 }
 
 TEST_CASE("what a list holds decides between overloads, too") {
@@ -825,7 +836,7 @@ TEST_CASE("everything a connection holds can be deleted at once (INST-7)") {
   call_as("d/h/1", "Account", "__createShared__", args("shared"));
   call_as("d/h/2", "Account", "__createIsolated__", args("c"));
   call_as("", "Account", "__createIsolated__", args("d"));
-  LocalFactory::delete_instances_of("d/h/1");
+  LocalFactory::release_connection("d/h/1");
   CHECK(call("a", "balance") == error("Could not find context: a"));
   CHECK(call("b", "nope") == error("Could not find context: b"));
   CHECK(call("shared", "balance") == result(0));
@@ -858,7 +869,7 @@ TEST_CASE("every instance that comes or goes is told, once") {
   CHECK(told.back() == "-a Account");
   call_as("d/h/1", "Account", "__createIsolated__", args("i"));
   CHECK(told.back() == "+i Account isolated d/h/1");
-  LocalFactory::delete_instances_of("d/h/1");
+  LocalFactory::release_connection("d/h/1");
   CHECK(told.back() == "-i Account isolated d/h/1");
   call("Account", "__createShared__", args("b"));
   LocalFactory::delete_instances();

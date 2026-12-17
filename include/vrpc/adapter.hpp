@@ -45,6 +45,7 @@ SOFTWARE.
 #define VRPC_VERSION_MINOR 2
 #define VRPC_VERSION_PATCH 0
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -67,7 +68,9 @@ SOFTWARE.
 #include <dlfcn.h>
 #endif
 
+#include <vrpc/events.hpp>
 #include <vrpc/json.hpp>
+#include <vrpc/registration.hpp>
 
 // How VRPC_DEFINE_TYPE reads a member: like an argument, see NumberCheck
 #undef VRPC_JSON_FROM
@@ -102,13 +105,6 @@ namespace detail {
 template <typename T>
 using no_ref_no_const =
     typename std::remove_const<typename std::remove_reference<T>::type>::type;
-
-// Singleton helper
-template <typename T>
-inline T& init() {
-  static T t;
-  return t;
-}
 
 // Throws for a number that does not fit the C++ type it is for. The JSON
 // library would change it without a word: for an int 3000000000 to -1294967296
@@ -355,8 +351,6 @@ auto variadic_bind(const Func& f)
   return detail::variadic_bind(detail::build_indices<sizeof...(Args)>{}, f);
 }
 
-typedef std::function<void(const json&)> CallbackHandler;
-
 struct Callback {
   static void register_callback_handler(const CallbackHandler& handler) {
     detail::init<CallbackHandler>() = handler;
@@ -365,38 +359,33 @@ struct Callback {
 
 namespace detail {
 
+// What a call needs besides its request, and what it leaves behind
+struct CallContext {
+  // Makes what a listener or callback sends with, by the index of its argument
+  std::function<Emitter(int index)> get_emitter;
+  // What an event function returned
+  Registration registration;
+
+  template <typename T>
+  void set_result(json& request, T&& result) {
+    request["r"] = std::forward<T>(result);
+  }
+
+  // Can not travel, its caller reads that all went well
+  void set_result(json& request, Registration&& result) {
+    request["r"] = true;
+    registration = std::move(result);
+  }
+};
+
 template <typename T>
 struct CallbackT;
 
 template <typename R, typename... Args>
-struct CallbackT<std::function<R(Args...)>>
-    : public std::enable_shared_from_this<CallbackT<std::function<R(Args...)>>>,
-      public vrpc::Callback {
-  // The callback's id, who receives it, and the protocol version they speak.
-  // Nothing else of the request, as a callback may be kept for long.
-  json _receiver;
-
-  CallbackT(const json& request, int index) {
-    _receiver["i"] = request["a"][index].get<std::string>();
-    for (const auto& key : {"s", "v"}) {
-      if (request.contains(key)) _receiver[key] = request[key];
-    }
-    _VRPC_DEBUG << "Constructed callback: " << _receiver << std::endl;
-  }
-
-  // May run on several threads at once
-  void wrapper(Args... args) {
-    json message = _receiver;
-    message["a"] = pack(args...);
-    detail::init<CallbackHandler>()(message);
-  }
-
-  auto bind_wrapper() {
-    auto func = &CallbackT<std::function<R(Args...)>>::wrapper;
-    auto ptr = std::enable_shared_from_this<
-        CallbackT<std::function<R(Args...)>>>::shared_from_this();
-    return detail::variadic_bind_member(
-        detail::build_indices<sizeof...(Args)>{}, func, ptr);
+struct CallbackT<std::function<R(Args...)>> {
+  // May be called by several threads at once
+  static std::function<R(Args...)> make(const Emitter& emit) {
+    return [emit](Args... args) { emit(pack(args...)); };
   }
 };
 
@@ -423,35 +412,35 @@ struct unpack_impl<I, A, Args...> {
             typename std::enable_if<std::is_reference<T>::value &&
                                         !is_std_function<T>::value,
                                     int>::type = 0>
-  static auto unpack(json& j)
+  static auto unpack(json& j, const CallContext& context)
       -> decltype(std::tuple_cat(
           std::make_tuple(std::declval<no_ref_no_const<T>>()),
-          unpack_impl<I + 1, Args...>::unpack(j))) {
+          unpack_impl<I + 1, Args...>::unpack(j, context))) {
     typedef typename std::remove_const<
         typename std::remove_reference<T>::type>::type T_no_ref_no_const;
     return std::tuple_cat(
         std::make_tuple(get_checked<T_no_ref_no_const>(j["a"][I])),
-        unpack_impl<I + 1, Args...>::unpack(j));
+        unpack_impl<I + 1, Args...>::unpack(j, context));
   }
 
   template <typename T = A,
             typename std::enable_if<!std::is_reference<T>::value &&
                                         !is_std_function<T>::value,
                                     int>::type = 0>
-  static auto unpack(json& j)
-      -> decltype(std::tuple_cat(std::make_tuple(std::declval<T>()),
-                                 unpack_impl<I + 1, Args...>::unpack(j))) {
+  static auto unpack(json& j, const CallContext& context)
+      -> decltype(std::tuple_cat(
+          std::make_tuple(std::declval<T>()),
+          unpack_impl<I + 1, Args...>::unpack(j, context))) {
     return std::tuple_cat(std::make_tuple(get_checked<T>(j["a"][I])),
-                          unpack_impl<I + 1, Args...>::unpack(j));
+                          unpack_impl<I + 1, Args...>::unpack(j, context));
   }
 
   template <typename T = A,
             typename std::enable_if<is_std_function<T>::value, int>::type = 0>
-  static auto unpack(json& j) {
-    // TODO hand over the index as template parameter
-    auto ptr = std::make_shared<CallbackT<no_ref_no_const<T>>>(j, I);
-    return std::tuple_cat(std::make_tuple(ptr->bind_wrapper()),
-                          unpack_impl<I + 1, Args...>::unpack(j));
+  static auto unpack(json& j, const CallContext& context) {
+    return std::tuple_cat(std::make_tuple(CallbackT<no_ref_no_const<T>>::make(
+                              context.get_emitter(I))),
+                          unpack_impl<I + 1, Args...>::unpack(j, context));
   }
 };
 
@@ -461,7 +450,8 @@ struct unpack_impl<I, A> {
             typename std::enable_if<std::is_reference<T>::value &&
                                         !is_std_function<T>::value,
                                     int>::type = 0>
-  static std::tuple<no_ref_no_const<T>> unpack(json& j) {
+  static std::tuple<no_ref_no_const<T>> unpack(json& j,
+                                               const CallContext& context) {
     return std::make_tuple(get_checked<no_ref_no_const<T>>(j["a"][I]));
   }
 
@@ -469,29 +459,31 @@ struct unpack_impl<I, A> {
             typename std::enable_if<!std::is_reference<T>::value &&
                                         !is_std_function<T>::value,
                                     int>::type = 0>
-  static std::tuple<T> unpack(json& j) {
+  static std::tuple<T> unpack(json& j, const CallContext& context) {
     return std::make_tuple(get_checked<T>(j["a"][I]));
   }
 
   template <typename T = A,
             typename std::enable_if<is_std_function<T>::value, int>::type = 0>
-  static auto unpack(json& j) {
-    auto ptr = std::make_shared<CallbackT<no_ref_no_const<T>>>(j, I);
-    return std::make_tuple(ptr->bind_wrapper());
+  static auto unpack(json& j, const CallContext& context) {
+    return std::make_tuple(
+        CallbackT<no_ref_no_const<T>>::make(context.get_emitter(I)));
   }
 };
 
 template <int I>
 struct unpack_impl<I> {
-  static std::tuple<> unpack(json&) { return {}; }
+  static std::tuple<> unpack(json&, const CallContext&) { return {}; }
 };
 
 // How well an argument fits a parameter's type: not at all (0), once it is
-// converted (1), or as it is (2)
+// converted (1), or as it is (2). The id of a callback is a text as well, but
+// rather a callback (3).
 template <typename T,
           typename std::enable_if<is_std_function<T>::value, int>::type = 0>
 int get_fit(const json& args, std::size_t index) {
-  return args.at(index).is_string() ? 2 : 0;
+  const json& arg = args.at(index);
+  return is_callback(arg) || is_subscription(arg) ? 3 : 0;
 }
 
 template <typename T,
@@ -559,12 +551,14 @@ inline std::string quote(const std::string& text) {
 
 /**
  * Unpack parameters into a tuple using perfect forwarding
- * @param j json with keys _1, _2, etc. encoding function arguments
+ * @param j json of the request, with the arguments in its "a"
+ * @param context makes the listeners and callbacks among them
  * @return std::tuple<Args...>
  */
 template <typename... Args>
-auto unpack(json& j) -> decltype(detail::unpack_impl<0, Args...>::unpack(j)) {
-  return detail::unpack_impl<0, Args...>::unpack(j);
+auto unpack(json& j, const detail::CallContext& context)
+    -> decltype(detail::unpack_impl<0, Args...>::unpack(j, context)) {
+  return detail::unpack_impl<0, Args...>::unpack(j, context);
 }
 
 namespace detail {
@@ -791,7 +785,9 @@ class Function {
     this->do_bind_instance(Value(instance));
   }
 
-  void call_function(json& json) { this->do_call_function(json); }
+  void call_function(json& json, detail::CallContext& context) {
+    this->do_call_function(json, context);
+  }
 
   // How well these arguments fit, 0 when the function can not take them
   int get_fit(const json& args) const { return this->do_get_fit(args); }
@@ -800,7 +796,7 @@ class Function {
 
  protected:
   virtual void do_bind_instance(const Value& instance) = 0;
-  virtual void do_call_function(json& json) = 0;
+  virtual void do_call_function(json& json, detail::CallContext& context) = 0;
   virtual int do_get_fit(const json& args) const = 0;
   virtual std::shared_ptr<Function> do_clone() = 0;
 };
@@ -846,9 +842,10 @@ class MemberFunction : public FunctionOf<Args...> {
     return std::static_pointer_cast<Function>(ptr);
   }
 
-  virtual void do_call_function(json& json) {
+  virtual void do_call_function(json& json, detail::CallContext& context) {
     try {
-      json["r"] = vrpc::call(_lambda(_ptr), vrpc::unpack<Args...>(json));
+      context.set_result(json, vrpc::call(_lambda(_ptr), vrpc::unpack<Args...>(
+                                                             json, context)));
     } catch (const std::exception& e) {
       json["e"] = std::string(e.what());
     }
@@ -875,9 +872,9 @@ class MemberFunction<Klass, Lambda, void, Args...>
     return std::static_pointer_cast<Function>(ptr);
   }
 
-  virtual void do_call_function(json& json) {
+  virtual void do_call_function(json& json, detail::CallContext& context) {
     try {
-      vrpc::call(_lambda(_ptr), vrpc::unpack<Args...>(json));
+      vrpc::call(_lambda(_ptr), vrpc::unpack<Args...>(json, context));
     } catch (const std::exception& e) {
       json["e"] = std::string(e.what());
     }
@@ -902,9 +899,10 @@ class StaticFunction : public FunctionOf<Args...> {
     return std::static_pointer_cast<Function>(ptr);
   }
 
-  virtual void do_call_function(json& json) {
+  virtual void do_call_function(json& json, detail::CallContext& context) {
     try {
-      json["r"] = vrpc::call(_lambda(), vrpc::unpack<Args...>(json));
+      context.set_result(
+          json, vrpc::call(_lambda(), vrpc::unpack<Args...>(json, context)));
     } catch (const std::exception& e) {
       json["e"] = std::string(e.what());
     }
@@ -929,9 +927,9 @@ class StaticFunction<Lambda, void, Args...> : public FunctionOf<Args...> {
     return std::static_pointer_cast<Function>(ptr);
   }
 
-  virtual void do_call_function(json& json) {
+  virtual void do_call_function(json& json, detail::CallContext& context) {
     try {
-      vrpc::call(_lambda(), vrpc::unpack<Args...>(json));
+      vrpc::call(_lambda(), vrpc::unpack<Args...>(json, context));
     } catch (const std::exception& e) {
       json["e"] = std::string(e.what());
     }
@@ -956,9 +954,10 @@ class ConstructorFunction : public FunctionOf<Args...> {
     return std::static_pointer_cast<Function>(ptr);
   }
 
-  virtual void do_call_function(json& json) {
+  virtual void do_call_function(json& json, detail::CallContext& context) {
     try {
-      json["r"] = vrpc::call(_lambda(json), vrpc::unpack<Args...>(json));
+      context.set_result(json, vrpc::call(_lambda(json), vrpc::unpack<Args...>(
+                                                             json, context)));
     } catch (const std::exception& e) {
       json["e"] = std::string(e.what());
     }
@@ -1005,6 +1004,16 @@ struct ret {
     j["description"] = description;
   }
 };
+// A client takes the function for one that calls back again and again, which
+// its name alone may not tell (protocol, CL-8)
+template <>
+struct ret<Registration> {
+  json j;
+  ret(const std::string& description) {
+    j["type"] = "Registration";
+    j["description"] = description;
+  }
+};
 template <>
 struct ret<void> {
   json j;
@@ -1037,6 +1046,9 @@ class LocalFactory {
   struct Instance {
     Value object;
     InstanceInfo info;
+    // False once it is deleted. Its callbacks are silent then, whoever still
+    // calls them.
+    std::shared_ptr<std::atomic<bool>> is_alive;
   };
   typedef std::unordered_map<std::string, Instance> Instances;
   // Several when JSON can not tell their parameters apart, e.g. int and double.
@@ -1055,6 +1067,8 @@ class LocalFactory {
   FunctionRegistry _function_registry;
   Instances _instances;
   InstanceHandler _instance_handler;
+  // Has a lock of its own
+  detail::Events _events;
   // Optional schema information
   MetaData _meta_data;
   // Maps: class_name => names of functions that have side effects although
@@ -1208,6 +1222,15 @@ class LocalFactory {
     rf._meta_data[class_name][function_name]["nosideeffects"] = true;
   }
 
+  // Declares that a function returns a Registration, for one that has no
+  // documentation to say so
+  static void declare_registration(const std::string& class_name,
+                                   const std::string& function_name) {
+    LocalFactory& rf = detail::init<LocalFactory>();
+    rf._meta_data[class_name][function_name]["ret"] =
+        detail::ret<Registration>("").j;
+  }
+
   static void declare_not_const(const std::string& class_name,
                                 const std::string& function_name) {
     detail::init<LocalFactory>()._not_const[class_name].insert(function_name);
@@ -1244,45 +1267,58 @@ class LocalFactory {
     }
     const std::string context = request["c"].get<std::string>();
     const std::string name = request["f"].get<std::string>();
-    const std::string function = name + vrpc::get_signature(args);
-    _VRPC_DEBUG << "Calling function: " << function << " with payload: " << args
-                << std::endl;
-    Overloads overloads;
+    _VRPC_DEBUG << "Calling function: " << context << "::" << name
+                << " with payload: " << args << std::endl;
+    LocalFactory& rf = detail::init<LocalFactory>();
+    Target target;
     try {
-      LocalFactory& rf = detail::init<LocalFactory>();
-      std::lock_guard<std::mutex> lock(rf._mutex);
-      const auto it_t = rf._function_registry.find(context);
-      if (it_t == rf._function_registry.end()) {
-        throw std::runtime_error("Could not find context: " + context);
+      if (!rf.find_target(request, context, name, target)) return;
+      if (detail::Events::is_declaration(args) && name != "once" &&
+          name != "prependOnceListener") {
+        rf.subscribe(request, target);
+        return;
       }
-      if (rf.is_answered(request, context, name)) return;
-      const auto it_f = it_t->second.find(function);
-      // A name that has a signature already is listed, but can not be called
-      if (it_f == it_t->second.end() || name.find('-') != std::string::npos) {
-        throw std::runtime_error(explain_missing(it_t->second, name, function));
-      }
-      overloads = it_f->second;
     } catch (const std::exception& e) {
       request["e"] = std::string(e.what());
       return;
     }
-    LocalFactory::choose(overloads, args)->call_function(request);
+    detail::CallContext call_context;
+    call_context.get_emitter = [&](int index) {
+      return make_callback(request, index, target.is_alive);
+    };
+    LocalFactory::choose(target.overloads, args)
+        ->call_function(request, call_context);
   }
 
-  // Deletes every instance, shared and isolated ones. Their destructors run on
-  // the calling thread.
+  // Deletes every instance, shared and isolated ones, and releases what static
+  // functions registered. Their destructors run on the calling thread.
   static void delete_instances() {
     for (const auto& info : LocalFactory::get_all_instances()) {
       LocalFactory::delete_instance(info.name);
     }
+    detail::init<LocalFactory>()._events.forget_all();
   }
 
-  // The same for the isolated instances of one connection
-  static void delete_instances_of(const std::string& owner) {
-    for (const auto& info : LocalFactory::get_all_instances()) {
-      if (!owner.empty() && info.owner == owner) {
-        LocalFactory::delete_instance(info.name);
+  // Whether a connection left something behind if it went now: subscriptions
+  // or isolated instances
+  static bool holds_anything(const std::string& connection) {
+    LocalFactory& rf = detail::init<LocalFactory>();
+    {
+      std::lock_guard<std::mutex> lock(rf._mutex);
+      for (const auto& kv : rf._instances) {
+        if (kv.second.info.owner == connection) return true;
       }
+    }
+    return rf._events.has_subscriptions(connection);
+  }
+
+  // The connection is gone: withdraws its subscriptions and deletes its
+  // isolated instances (protocol, AG-11)
+  static void release_connection(const std::string& connection) {
+    if (connection.empty()) return;  // the program itself
+    detail::init<LocalFactory>()._events.unsubscribe(connection);
+    for (const auto& info : LocalFactory::get_all_instances()) {
+      if (info.owner == connection) LocalFactory::delete_instance(info.name);
     }
   }
 
@@ -1304,6 +1340,81 @@ class LocalFactory {
   LocalFactory(const LocalFactory&) = delete;
 
   virtual ~LocalFactory() = default;
+
+  // What a request is for
+  struct Target {
+    Overloads overloads;
+    std::shared_ptr<std::atomic<bool>> is_alive;  // of an instance only
+  };
+
+  // Returns false for a request that needs no bound code, and has its answer.
+  // Throws what refuses it.
+  bool find_target(json& request,
+                   const std::string& context,
+                   const std::string& name,
+                   Target& target) {
+    const json& args = request["a"];
+    // Reaches all contexts, and an agent on any class
+    if (name == "__unsubscribe__") {
+      _events.unsubscribe(args, detail::get_sender(request));
+      request["r"] = true;
+      return false;
+    }
+    const bool is_for_events = is_about_events(request, name);
+    const bool is_off = name == "off" || name == "removeListener";
+    {
+      std::lock_guard<std::mutex> lock(_mutex);
+      const auto functions = _function_registry.find(context);
+      if (functions == _function_registry.end()) {
+        throw std::runtime_error("Could not find context: " + context);
+      }
+      if (is_answered(request, context, name)) return false;
+      const auto instance = _instances.find(context);
+      if (instance != _instances.end()) {
+        target.is_alive = instance->second.is_alive;
+      }
+      const std::string function = name + vrpc::get_signature(args);
+      const auto it = functions->second.find(function);
+      // A name that has a signature already is listed, but can not be called
+      if (it != functions->second.end() &&
+          name.find('-') == std::string::npos) {
+        target.overloads = it->second;
+      } else if (!is_for_events &&
+                 !(is_off && is_listed(functions->second, name))) {
+        throw std::runtime_error(
+            explain_missing(functions->second, name, function));
+      }
+    }
+    if (is_for_events) {
+      answer_about_events(request, context, name);
+      return false;
+    }
+    if (is_off && !is_fitting(target.overloads, args)) {
+      // A client removes a listener it does not have any more, e.g. one from
+      // before a restart (CALL-9). What fits the function is for the function.
+      if (args.size() < 2 || detail::is_callback(args[1])) {
+        throw std::runtime_error("Could not find function: " + name);
+      }
+      request["r"] = true;
+      return false;
+    }
+    return true;
+  }
+
+  static bool is_listed(const StringFunctionMap& functions,
+                        const std::string& name) {
+    for (const auto& kv : functions) {
+      if (kv.first.substr(0, kv.first.find('-')) == name) return true;
+    }
+    return false;
+  }
+
+  static bool is_fitting(const Overloads& overloads, const json& args) {
+    for (const auto& overload : overloads) {
+      if (overload->get_fit(args) > 0) return true;
+    }
+    return false;
+  }
 
   static void register_class_function(
       const std::string& class_name,
@@ -1419,6 +1530,95 @@ class LocalFactory {
     return true;
   }
 
+  // Sends what a one-shot callback is called with to the sender of its request
+  static detail::Emitter make_callback(
+      const json& request,
+      int index,
+      const std::shared_ptr<std::atomic<bool>>& is_alive) {
+    // The callback's id, who receives it, and the protocol version they speak.
+    // Nothing else of the request, as a callback may be kept for long.
+    json receiver{{"i", request["a"][index].get<std::string>()}};
+    for (const auto& key : {"s", "v"}) {
+      if (request.contains(key)) receiver[key] = request[key];
+    }
+    return [receiver, is_alive](const json& args) {
+      if (is_alive && !*is_alive) return;
+      json message = receiver;
+      message["a"] = args;
+      detail::init<CallbackHandler>()(message);
+    };
+  }
+
+  // Requests that withdraw, list or end subscriptions. The bound code has no
+  // such functions, and is not called if it has.
+  static bool is_about_events(const json& request, const std::string& name) {
+    return name == "__registrations__" || name == "__end__" ||
+           name == "removeAllListeners" ||
+           (detail::Events::is_declaration(request["a"]) &&
+            detail::Remover(name, request.value("v", json())));
+  }
+
+  void answer_about_events(json& request,
+                           const std::string& context,
+                           const std::string& name) {
+    const json& args = request["a"];
+    const auto get = [&](std::size_t i, const json& otherwise) {
+      return i < args.size() ? args[i] : otherwise;
+    };
+    if (name == "__registrations__") {
+      request["r"] = _events.list(context);
+    } else if (name == "__end__") {
+      request["r"] = _events.end(context, get(0, json()), get(1, json::array()),
+                                 get(2, json()));
+    } else if (name == "removeAllListeners") {
+      // Those of the sender, not all there are (CALL-8, EV-15)
+      _events.unsubscribe_event(context, get(0, json()),
+                                detail::get_sender(request));
+      request["r"] = true;
+    } else {
+      _events.unsubscribe(request,
+                          detail::Remover(name, request.value("v", json())));
+      request["r"] = true;
+    }
+  }
+
+  // Calls an event function for the first subscription, and adds further ones
+  void subscribe(json& request, const Target& target) {
+    const json& args = request["a"];
+    const auto declaration = _events.declare(request);
+    const auto& source = declaration.source;
+    if (declaration.is_first) {
+      detail::CallContext call_context;
+      call_context.get_emitter = [&](int index) {
+        if (!detail::is_subscription(args[index])) {
+          return make_callback(request, index, target.is_alive);
+        }
+        std::size_t listener = 0;
+        for (int i = 0; i < index; ++i) {
+          if (detail::is_subscription(args[i])) ++listener;
+        }
+        return detail::Events::make_listener(source, listener);
+      };
+      try {
+        LocalFactory::choose(target.overloads, args)
+            ->call_function(request, call_context);
+      } catch (...) {
+        _events.drop(source);
+        throw;
+      }
+      if (request.contains("e")) {
+        _events.drop(source);
+        return;
+      }
+      json answer = json::object();
+      if (request.contains("r")) answer["r"] = request["r"];
+      _events.settle(source, answer, std::move(call_context.registration));
+    }
+    _events.greet(declaration);
+    const json answer = _events.get_answer(source);
+    if (answer.contains("r")) request["r"] = answer["r"];
+  }
+
   static void tell(const InstanceInfo& info, bool is_there) {
     LocalFactory& rf = detail::init<LocalFactory>();
     InstanceHandler handler;
@@ -1440,12 +1640,14 @@ class LocalFactory {
   template <typename Klass, typename... Args>
   static std::string create_instance(const InstanceInfo& info, Args... args) {
     auto ptr = std::shared_ptr<Klass>(new Klass(args...));
+    const auto is_alive = std::make_shared<std::atomic<bool>>(true);
     LocalFactory& rf = detail::init<LocalFactory>();
     {
       std::lock_guard<std::mutex> lock(rf._mutex);
       // Keep instance alive by saving the shared_ptr. Another one may have
       // come under its name while it was constructed, that stays.
-      if (!rf._instances.insert({info.name, {Value(ptr), info}}).second) {
+      if (!rf._instances.insert({info.name, {Value(ptr), info, is_alive}})
+               .second) {
         return info.name;
       }
       // Bind member functions
@@ -1473,11 +1675,14 @@ class LocalFactory {
       if (it == rf._instances.end()) return false;
       instance.object.swap(it->second.object);
       instance.info = it->second.info;
+      *it->second.is_alive = false;
       functions.swap(rf._function_registry[name]);
       rf._function_registry.erase(name);
       rf._instances.erase(it);
     }
     LocalFactory::tell(instance.info, false);
+    // While the instance is still there for it
+    rf._events.forget(name);
     return true;
   }
 
@@ -1579,6 +1784,9 @@ struct MemberFunctionRegistrar {
     } else {
       LocalFactory::declare_not_const(class_name, full_function_name);
     }
+    if (std::is_same<Ret, Registration>::value) {
+      LocalFactory::declare_registration(class_name, full_function_name);
+    }
   }
 };
 
@@ -1633,6 +1841,9 @@ struct StaticFunctionRegistrar {
                                          vrpc::get_signature<Args...>());
     LocalFactory::register_static_function<Func, f, Ret, Args...>(
         class_name, full_function_name);
+    if (std::is_same<Ret, Registration>::value) {
+      LocalFactory::declare_registration(class_name, full_function_name);
+    }
   }
 };
 

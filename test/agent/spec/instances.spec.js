@@ -210,7 +210,7 @@ describe('Instances', () => {
     const topic = `${agent.topic}/+/__classInfoConcise__`
     await observer.subscribe(topic)
     // one per class is retained
-    await until(() => observer.received.length === 5, 'the class infos')
+    await until(() => observer.received.length === 6, 'the class infos')
     const changes = async action => {
       const before = observer.received.length
       await action()
@@ -293,6 +293,22 @@ describe('Instances', () => {
       await becomes(3, 3)
       request('createIsolated', ['four'])
       await becomes(4, 3)
+      // a subscription counts as well
+      request('delete', ['four'])
+      await becomes(4, 4)
+      const subscription = `__e__${client}/s1`
+      fake.deliver(`${watching.topic}/Counter/three/onValue`, {
+        a: [subscription],
+        i: 'subscribe',
+        s: client
+      })
+      await becomes(5, 4)
+      fake.deliver(`${watching.topic}/Nobody/__static__/__unsubscribe__`, {
+        a: [subscription],
+        i: 'unsubscribe',
+        s: client
+      })
+      await becomes(5, 5)
     } finally {
       await watching.kill()
       await fake.end()

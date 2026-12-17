@@ -32,7 +32,7 @@ include(FetchContent)
 FetchContent_Declare(
   vrpc
   GIT_REPOSITORY https://github.com/heisenware/vrpc-hpp.git
-  GIT_TAG        v3.1.3
+  GIT_TAG        v3.2.0
 )
 FetchContent_MakeAvailable(vrpc)
 
@@ -47,25 +47,39 @@ target_link_libraries(my_vrpc_agent PRIVATE vrpc::vrpc)
 
 ```cpp
 // Foo.hpp
-#include <iostream>
 #include <functional>
+#include <map>
+#include <vrpc/registration.hpp>
 
 class Foo {
   int _value;
+  int _next = 0;
+  std::map<int, std::function<void(int)>> _listeners;
 
 public:
   Foo(int initial_value) : _value(initial_value) {}
 
   int increment() {
-    return ++_value;
+    ++_value;
+    for (const auto& entry : _listeners) entry.second(_value);
+    return _value;
   }
 
-  // VRPC supports asynchronous callbacks out of the box!
-  void onValue(const std::function<void(int)>& callback) {
-     callback(_value);
+  // VRPC supports events out of the box! This is called once, however many
+  // clients listen.
+  vrpc::Registration onValue(const std::function<void(int)>& listener) {
+    const int id = _next++;
+    _listeners[id] = listener;
+    return vrpc::Registration(
+        [this, id] { _listeners.erase(id); },     // when nobody listens any more
+        [this, listener] { listener(_value); });  // greets everybody who begins to
   }
 };
 ```
+
+Existing classes whose functions just take a listener and return nothing work as
+they are. [docs/adapter.md](docs/adapter.md#events) tells when a `Registration`
+is worth it.
 
 ### 3. Bind it using VRPC
 
@@ -79,7 +93,7 @@ VRPC_CTOR(Foo, int)
 
 // Bind the member functions
 VRPC_MEMBER_FUNCTION(Foo, int, increment)
-VRPC_MEMBER_FUNCTION(Foo, void, onValue, VRPC_CALLBACK(int))
+VRPC_MEMBER_FUNCTION(Foo, vrpc::Registration, onValue, VRPC_CALLBACK(int))
 ```
 
 ### 4. Build and Start the Agent (Secure by Default)
@@ -135,14 +149,14 @@ async function main() {
     args: [41]
   })
 
+  // Listen to C++ events across the network!
+  await foo.onValue(val => {
+    console.log(`C++ emitted: ${val}`) // 41, then 42
+  })
+
   // Call functions natively
   const result = await foo.increment()
   console.log(result) // 42
-
-  // Listen to C++ callbacks across the network!
-  await foo.onValue(val => {
-    console.log(`C++ emitted: ${val}`)
-  })
 }
 
 main().catch(console.error)

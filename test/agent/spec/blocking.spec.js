@@ -61,6 +61,26 @@ describe('A call that blocks', () => {
     assert.equal(answers.length, 0)
   })
 
+  it('does not keep anybody from withdrawing a subscription', async () => {
+    await start(['--call-timeout', '0.3', '--max-queued-calls', '1'])
+    await connection.call(agent, 'Thermometer/__createShared__', ['t'])
+    const ids = [1, 2].map(n => `__e__${connection.id}/s${n}`)
+    for (const id of ids) {
+      await connection.call(agent, 'Thermometer/t/onValue', [id])
+    }
+    const blocking = assert.rejects(block(1000), /timed out/)
+    const unsubscribe = id =>
+      connection.call(agent, 'Thermometer/__unsubscribe__', [id])
+    // one waits when the call is overdue, one comes after that
+    const waiting = unsubscribe(ids[0])
+    await blocking
+    assert.deepEqual(await Promise.all([waiting, unsubscribe(ids[1])]), [
+      true,
+      true
+    ])
+    assert.equal(await connection.call(agent, 'Thermometer/t/listeners'), 0)
+  })
+
   it('lets no more than --max-queued-calls wait', async () => {
     await start(['--max-queued-calls', '2'])
     const blocking = block(1000)

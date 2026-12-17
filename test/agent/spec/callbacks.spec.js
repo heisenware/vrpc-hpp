@@ -57,7 +57,7 @@ describe('A callback', () => {
         () => connection.on(topic).find(({ json }) => json.i === id),
         'the callback'
       )
-      assert.deepEqual(message.json, { a: [1], i: id, v: 3 })
+      assert.deepEqual(message.json, { a: [1], i: id, v: 4 })
     }
   })
 
@@ -74,7 +74,7 @@ describe('A callback', () => {
         ['callback', '__f__told', connection.id],
         ['event', `__e__${event}`, event]
       ]) {
-        await connection.call(agent, 'Device/device/tell', [id, false], { v: 4 })
+        await connection.call(agent, 'Device/device/tell', [id, false])
         const [message] = await until(() => {
           const messages = received(id)
           return messages.length && messages
@@ -89,9 +89,10 @@ describe('A callback', () => {
     })
 
     it('is not sent to an older one, who would not understand', async () => {
-      await connection.call(agent, 'Device/device/tell', ['__f__old', false])
+      const old = { v: 3 }
+      await connection.call(agent, 'Device/device/tell', ['__f__old', false], old)
       // what comes after it has arrived
-      await connection.call(agent, 'Device/device/tell', ['__f__new', true])
+      await connection.call(agent, 'Device/device/tell', ['__f__new', true], old)
       await until(() => received('__f__new').length, 'the next callback')
       assert.deepEqual(received('__f__old'), [])
     })

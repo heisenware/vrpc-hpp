@@ -56,19 +56,19 @@ describe('A call', () => {
     it('with the id of the request, whatever that is', async () => {
       for (const i of ['some-id', 17, { a: [1] }]) {
         const answer = await connection.request(agent, 'Counter/next', [1], { i })
-        assert.deepEqual(answer, { r: 2, i, v: 3 })
+        assert.deepEqual(answer, { r: 2, i, v: 4 })
       }
     })
 
     it('with the version of the agent, not of the request (MSG-6)', async () => {
-      for (const v of [2, 4, undefined]) {
+      for (const v of [2, 3, undefined]) {
         const { v: answered } = await connection.request(
           agent,
           'Counter/next',
           [1],
           { v }
         )
-        assert.equal(answered, 3)
+        assert.equal(answered, 4)
       }
     })
 
@@ -76,14 +76,14 @@ describe('A call', () => {
       const brought = { r: 'result', e: 'error', more: 1, i: 'brought' }
       assert.deepEqual(
         await connection.request(agent, 'Counter/next', [1], brought),
-        { r: 2, i: 'brought', v: 3 }
+        { r: 2, i: 'brought', v: 4 }
       )
       assert.deepEqual(
         await connection.request(agent, 'Device/device/fail', [], {
           ...brought,
           i: 'again'
         }),
-        { e: { message: 'no such device' }, i: 'again', v: 3 }
+        { e: { message: 'no such device' }, i: 'again', v: 4 }
       )
     })
 
@@ -92,7 +92,7 @@ describe('A call', () => {
         await connection.request(agent, 'Counter/countdown', ['__f__x', 0], {
           i: 'void'
         }),
-        { i: 'void', v: 3 }
+        { i: 'void', v: 4 }
       )
     })
 
@@ -125,6 +125,16 @@ describe('A call', () => {
       assert.equal(other.on(other.id).length, 1)
       await other.end()
     })
+  })
+
+  it('shows that its sender is there, on any class (AG-14)', async () => {
+    for (const className of ['Counter', 'Nobody']) {
+      const i = `present-${className}`
+      assert.deepEqual(
+        await connection.request(agent, `${className}/__present__`, [], { i }),
+        { r: true, i, v: 4 }
+      )
+    }
   })
 
   it('reaches what its topic says, not what its content says', async () => {

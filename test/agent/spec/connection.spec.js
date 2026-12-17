@@ -27,13 +27,14 @@ describe('The connection of an agent', () => {
     before(async () => {
       broker = await Broker.start()
       const earlier = await Connection.open(broker)
+      const listening = await Connection.open(broker)
       agent = new Agent(broker)
       await earlier.ready(agent)
       await earlier.call(agent, 'Counter/__createShared__', ['shared', 5])
       await earlier.call(agent, 'Counter/__createIsolated__', ['isolated', 6])
       id = earlier.id
-      topic = `${id}/s1`
-      await earlier.call(agent, 'Counter/shared/onValue', [`__e__${topic}`])
+      topic = `${listening.id}/s1`
+      await listening.call(agent, 'Counter/shared/onValue', [`__e__${topic}`])
       await broker.kill()
       await broker.start()
       connection = await Connection.open(broker)

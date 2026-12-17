@@ -30,8 +30,8 @@ run() { # <executable>
 
 FAILED=()
 for arch in i686 x86_64; do
-  for test in meta/nosideeffects adapter/adapter adapter/macros \
-              worker/worker worker/options; do
+  for test in meta/nosideeffects adapter/adapter adapter/events \
+              adapter/macros worker/worker worker/options; do
     name=$(basename $test)-$arch
     compile $arch "$name.exe" $test.cpp
     run "$name.exe" || FAILED+=("$name")

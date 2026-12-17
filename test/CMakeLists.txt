@@ -20,8 +20,8 @@ function(add_test_program name source)
   endif()
 endfunction()
 
-foreach(test IN ITEMS meta/nosideeffects adapter/adapter adapter/macros
-                      worker/worker worker/options)
+foreach(test IN ITEMS meta/nosideeffects adapter/adapter adapter/events
+                      adapter/macros worker/worker worker/options)
   get_filename_component(name ${test} NAME)
   add_test_program(${name} ${test}.cpp)
   add_test(NAME ${name} COMMAND ${name})
