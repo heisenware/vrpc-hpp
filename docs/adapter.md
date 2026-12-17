@@ -149,6 +149,9 @@ The instances are called one after the other. One that fails does not keep the
 others from being called. Listeners and callbacks get the name of the instance as
 their first argument.
 
+That may take longer than clients usually wait for an answer: the agent confirms
+the request at once, and the results follow when all instances are through.
+
 ## Adding function and parameter documentation
 
 You may want to add function and parameter documentation to the bound functions

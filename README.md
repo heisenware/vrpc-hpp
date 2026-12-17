@@ -96,7 +96,7 @@ VRPC_MEMBER_FUNCTION(Foo, int, increment)
 VRPC_MEMBER_FUNCTION(Foo, vrpc::Registration, onValue, VRPC_CALLBACK(int))
 ```
 
-### 4. Build and Start the Agent (Secure by Default)
+### 4. Build and Start the Agent
 
 VRPC is designed for the modern web and uses TLS/SSL to connect securely to your broker (`mqtts://` or `ssl://`). This requires OpenSSL.
 
@@ -115,8 +115,10 @@ cmake .. -DVRPC_WITH_TLS=ON
 make
 
 # Start the agent and connect securely!
-./my_vrpc_agent -d my_domain -a cpp_edge_device -b mqtts://broker.hivemq.com:8883
+./my_vrpc_agent -d my_domain -a cpp_edge_device -b mqtts://broker.hivemq.com:8883 --verify-broker
 ```
+
+Without `--verify-broker` the connection is encrypted, but the agent does not check whether it really talks to your broker. For a broker with a certificate of your own use `--ca-file <file>`, see [the agent's documentation](docs/agent.md#the-connection).
 
 _(Note: You can also force VRPC to use its bundled Boost headers by passing `-DVRPC_USE_BUNDLED_BOOST=ON` during configuration)._
 

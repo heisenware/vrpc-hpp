@@ -27,6 +27,8 @@ at a time. A second thread runs MQTT and takes all decisions about calls.
 - Bound code never runs on the MQTT thread, destructors included.
 - The client (`_client`) is used on the MQTT thread only. From elsewhere use
   `publish()`.
+- Nothing may keep the MQTT thread: connecting is asynchronous, and nothing is
+  sent before the broker accepted the connection (`send()`).
 - `LocalFactory` and its events are shared: no mutex is held while bound code
   runs or a message is sent. Listeners may be called by any thread.
 

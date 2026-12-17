@@ -135,7 +135,6 @@ describe('A call', () => {
         `${className}/${special}`,
         args
       )
-      if (first.e) return first
       assert.match(first.r, new RegExp(`^__p__${special}-.{8}-\\d+$`))
       const [, second] = await until(() => {
         const messages = connection
@@ -207,7 +206,33 @@ describe('A call', () => {
       )
     })
 
-    it('is refused at once when it makes no sense', async () => {
+    it('is confirmed at once, however long it takes (CALL-6)', async () => {
+      // A client waits for the first answer only so long
+      const start = Date.now()
+      connection.publish(`${agent.topic}/Device/device/block`, {
+        a: [1000],
+        i: 'block',
+        s: connection.id
+      })
+      const { r } = await connection.request(
+        agent,
+        'Device/__callMatching__',
+        ['device-*', 'block', 500]
+      )
+      assert.match(r, /^__p__/)
+      assert.ok(Date.now() - start < 500)
+      const second = await until(
+        () => connection.on(connection.id).find(({ json }) => json.i === r),
+        'the second answer'
+      )
+      assert.ok(Date.now() - start >= 2000)
+      assert.deepEqual(second.json.r, [
+        { id: 'device-1', val: 500 },
+        { id: 'device-2', val: 500 }
+      ])
+    })
+
+    it('is refused when it makes no sense', async () => {
       assert.deepEqual((await callAll('Counter', ['nothing'])).e, {
         message: 'Could not find function: nothing'
       })

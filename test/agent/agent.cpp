@@ -192,6 +192,7 @@ VRPC_STATIC_FUNCTION(Process,
 //   TEST_INSTANCE=<name>  makes a Counter of that name before it connects, and
 //                         a Thermometer named t-<name>
 //   TEST_KEEP_STUCK=1     goes on when a call is stuck
+//   TEST_PRESENCE_WINDOW  how long clients have to show up, in milliseconds
 int main(int argc, char** argv) {
   vrpc::VrpcAgent::Options options;
   const char* const instance = std::getenv("TEST_INSTANCE");
@@ -208,6 +209,10 @@ int main(int argc, char** argv) {
                 << call.instance << "/" << call.function << std::endl;
       return true;
     };
+  }
+  const char* const window = std::getenv("TEST_PRESENCE_WINDOW");
+  if (window) {
+    options.presence_window = std::chrono::milliseconds(std::atoi(window));
   }
   Process::agent = vrpc::VrpcAgent::from_commandline(argc, argv, options);
   if (!Process::agent) return EXIT_FAILURE;

@@ -340,6 +340,43 @@ describe('The JavaScript client', () => {
     await stormy.end()
   }).timeout(60000)
 
+  it('keeps its own instances unless it left while the agent was away', async () => {
+    const stormy = await Broker.start()
+    const env = { TEST_PRESENCE_WINDOW: '9000' }
+    const agent = new Agent(stormy, [], { domain, env })
+    const where = { agent: agent.name, className: 'Counter' }
+    const [staying, leaving] = await Promise.all(
+      ['staying', 'leaving'].map(async instance => {
+        const client = new VrpcClient({
+          broker: stormy.url,
+          domain,
+          timeout: 5000
+        })
+        await client.connect()
+        const counter = await client.create({
+          ...where,
+          instance,
+          isIsolated: true
+        })
+        return { client, counter }
+      })
+    )
+    const alive = () =>
+      staying.client
+        .callStatic({ ...where, functionName: 'alive' })
+        .catch(() => undefined)
+    assert.equal(await alive(), 2)
+    await stormy.kill()
+    await leaving.client.end()
+    await stormy.start()
+    await until(async () => (await alive()) === 1, 'the other to go', 25000)
+    await wait(1000)
+    assert.equal(await staying.counter.increment(), 1)
+    await staying.client.end()
+    await agent.kill()
+    await stormy.end()
+  }).timeout(60000)
+
   it('receives errors', async () => {
     const where = { agent: first.name, className: 'Counter' }
     const device = await client.create({

@@ -16,6 +16,9 @@ This version speaks protocol 4 of VRPC, as vrpc-js does since 3.15.0. Clients of
 - **All instances can be called at once** (`callAll`), or those a selection has (protocol, section 11). Events of all instances need a single subscription. Without a selection such a call was not answered before.
 - **Subscriptions survive**: clients of protocol 4 renew them when the agent was restarted, and hear of every event once.
 - **Registrations can be listed and ended** by clients, and everybody who listened is told.
+- **The broker's certificate can be checked**: `--verify-broker` (`verify_broker`) accepts a broker only with a valid certificate for its host name, `--ca-file` (`ca_file`) names the certificates to trust. Still off by default, but an agent that does not check warns when it starts.
+- **Clients that leave while the agent has no connection are noticed**: their isolated instances and subscriptions used to stay forever. Once it is back the agent asks clients whether they are still there, and gives them 90 seconds (`presence_window`). Needs clients that can answer, vrpc-js from 3.20.0 on.
+- **Refused subscriptions are tried again** until the broker grants them, and reported. An agent whose broker could not check permissions for a moment looked online and did not answer until its next connect.
 - **A const member function declares that calling it changes nothing**: its meta data carries `"nosideeffects": true` (VRPC protocol, section 16.3), by the language's own promise - `VRPC_CONST_MEMBER_FUNCTION`, `VRPC_VOID_MEMBER_FUNCTION_CONST` and the documented variant alike. An overload of the same signature that is not const takes the declaration back. A broker that reads class infos can then let a connection call exactly such functions.
 - **`VRPC_CONST_MEMBER_FUNCTION_X`**: a const member function with documentation. The variants existed inside the header, but no public macro reached them.
 - **`VRPC_SIDE_EFFECTS(Klass, Function)`**: for a const member function that acts nonetheless - on a device behind a pointer member, say - no overload of the name is declared.
@@ -29,6 +32,8 @@ This version speaks protocol 4 of VRPC, as vrpc-js does since 3.15.0. Clients of
 ### Changed
 
 - The agent does not print its password any more when it starts.
+- With TLS the agent tells the host name it looks for (SNI), which brokers behind a shared address need.
+- An agent without TLS warns when the broker's address says `ssl://` or `mqtts://`: its connection is not encrypted.
 - `--version` prints the version of the library. It always printed 3.0.0.
 - **A number that does not fit its parameter is an error**: 3000000000 arrived as -1294967296 at an `int`, and 1.9 as 1. This holds within containers and types of `VRPC_DEFINE_TYPE`, too. 2.0 still is a 2.
 - **An isolated instance belongs to the connection that created it** (protocol, INST-3): everybody who knew its name could call and delete it.
@@ -46,6 +51,8 @@ This version speaks protocol 4 of VRPC, as vrpc-js does since 3.15.0. Clients of
 ### Fixed
 
 - **The macros work with Visual Studio** as they do elsewhere. The forms that name the number of their arguments, e.g. `_VRPC_MEMBER_FUNCTION_5`, are not needed any more, and still work.
+- **A broker that fell silent kept the agent offline**: a connection that ended without a word - an unplugged cable, a firewall - was not noticed for minutes, if at all, and one that was accepted but never answered not at all. The agent connects anew now.
+- **Classes of an earlier version stayed visible**: when a program does not offer a class any more, its description is removed from the broker.
 - **An instance named `#` took the agent offline**, as did every other name that can not be part of an MQTT topic, and a request from a sender that is none.
 - **The agent announced itself before it could be called**: calls sent at once were lost. It waits until the broker has answered all subscriptions now.
 - **Overloads for `int` and `double` replaced each other**: the value decides now, 1 goes to the `int` and 1.5 to the `double`. The same holds for other overloads JSON has one type for, e.g. `std::vector<int>` and `std::vector<std::string>`.

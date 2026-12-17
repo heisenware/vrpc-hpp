@@ -112,6 +112,25 @@ int main() {
   expect(vrpc::LocalFactory::get_instances("Device").empty(),
          "no instance outlives the worker's stop hook");
 
+  // a broker that takes the connection and says nothing: the system accepts it
+  boost::asio::io_context ioc;
+  const auto address = boost::asio::ip::address_v4::loopback();
+  boost::asio::ip::tcp::acceptor silent(ioc, {address, 0});
+  options = vrpc::VrpcAgent::Options();
+  options.agent = "worker-test";
+  options.broker =
+      "tcp://127.0.0.1:" + std::to_string(silent.local_endpoint().port());
+  agent = vrpc::VrpcAgent::create(options);
+  std::thread impatient([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    agent->end();
+  });
+  const auto start = std::chrono::steady_clock::now();
+  agent->serve();
+  impatient.join();
+  expect(std::chrono::steady_clock::now() - start < std::chrono::seconds(3),
+         "the agent ends although the broker is silent");
+
   // the command line completes what the program sets
   const auto parse = [](std::vector<std::string> args) {
     std::vector<char*> argv;

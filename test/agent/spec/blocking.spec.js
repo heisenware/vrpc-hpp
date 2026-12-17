@@ -61,6 +61,29 @@ describe('A call that blocks', () => {
     assert.equal(answers.length, 0)
   })
 
+  it('answers a call to all that was confirmed already, too', async () => {
+    await start(['--call-timeout', '0.5'])
+    const callAll = async () => {
+      const promise = await connection.call(agent, 'Device/__callAll__', [
+        'block',
+        1000
+      ])
+      const answer = await until(
+        () => connection.on(connection.id).find(({ json }) => json.i === promise),
+        'the second answer'
+      )
+      return answer.json.e
+    }
+    const overdue = "call to 'Device::__callAll__' timed out after 0.5 s"
+    const errors = await Promise.all([callAll(), callAll()])
+    assert.deepEqual(errors, [
+      { message: overdue },
+      { message: `agent is busy: ${overdue}` }
+    ])
+    // before it is confirmed it is refused like any other
+    await assert.rejects(callAll(), /^Error: agent is busy/)
+  })
+
   it('does not keep anybody from withdrawing a subscription', async () => {
     await start(['--call-timeout', '0.3', '--max-queued-calls', '1'])
     await connection.call(agent, 'Thermometer/__createShared__', ['t'])

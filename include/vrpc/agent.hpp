@@ -2,6 +2,7 @@
 #define MQTT_USE_TLS
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <bitset>
 #include <chrono>
@@ -71,10 +72,17 @@ class VrpcAgent {
 
   struct Call;
 
-  // Connections whose presence is watched, because they leave something behind
-  // when they go: subscriptions or isolated instances. With the calls that are
-  // about to add some.
-  std::unordered_map<std::string, std::set<const Call*>> _watched;
+  // A connection whose presence is watched, because it leaves something behind
+  // when it goes: subscriptions or isolated instances
+  struct Watched {
+    std::set<const Call*> calls;  // those that are about to add some
+    bool answers_probes = false;
+    // Whether the broker lets the agent hear of it, on this connection
+    bool is_audible = false;
+    // Whether it has yet to show itself on this connection
+    bool is_silent = false;
+  };
+  std::unordered_map<std::string, Watched> _watched;
 
   // Promises of two agents must not be mistaken for each other by a client that
   // waits for both
@@ -86,32 +94,38 @@ class VrpcAgent {
   std::shared_ptr<Call> _current;
 
 #ifdef VRPC_USE_TLS
-
-  typedef std::shared_ptr<mqtt::callable_overlay<mqtt::sync_client<
-      mqtt::tcp_endpoint<mqtt::tls::stream<as::ip::tcp::socket>,
-                         as::io_context::strand>>>>
-      TlsClient;
-
-  TlsClient _client;
-
+  typedef boost::asio::ssl::stream<boost::asio::ip::tcp::socket> Stream;
 #else
-
-  // mqtt client
-  typedef std::shared_ptr<mqtt::callable_overlay<mqtt::sync_client<
-      mqtt::tcp_endpoint<as::ip::tcp::socket, as::io_context::strand>>>>
-      Client;
-
-  Client _client;
-
+  typedef boost::asio::ip::tcp::socket Stream;
 #endif
+  typedef mqtt::tcp_endpoint<Stream, boost::asio::io_context::strand> Socket;
+
+  // Sends synchronously, but connects asynchronously: nobody knows how long
+  // that takes
+  std::shared_ptr<mqtt::callable_overlay<mqtt::client<Socket>>> _client;
 
   using packet_id_t =
       typename std::remove_reference_t<decltype(*_client)>::packet_id_t;
 
-  // Subscriptions the broker did not answer yet, and whether the agent told
-  // that it is online
-  std::set<packet_id_t> _unanswered;
+  // Topics the broker did not answer the subscription of yet, empty when it is
+  // not needed any more, and whether the agent told that it is online
+  std::map<packet_id_t, std::string> _unanswered;
   bool _is_announced = false;
+
+  // Topics whose subscription the broker refused, and when to try them again
+  std::set<std::string> _refused;
+  bool _is_retrying = false;
+  std::chrono::seconds _retry_delay{1};
+  boost::asio::steady_timer _retry_timer{_ioc};
+
+  boost::asio::steady_timer _reconnect_timer{_ioc};
+  // How often the broker was asked for a sign of life in vain
+  int _silence = 0;
+  boost::asio::steady_timer _silence_timer{_ioc};
+
+  std::chrono::milliseconds _presence_window;
+  boost::asio::steady_timer _presence_timer{_ioc};
+  bool _is_broker_verified;
 
   std::function<void()> _on_worker_start;
   std::function<void()> _on_worker_stop;
@@ -144,6 +158,20 @@ class VrpcAgent {
 #else
     std::string broker = "tcp://vrpc.io:1883";
 #endif
+
+    // Connect to a broker only that has a certificate for its host name, from
+    // an authority the system trusts. Without, anybody on the way may take the
+    // broker's place.
+    bool verify_broker = false;
+    // Trust the certificates in this file (PEM) instead, e.g. that of a company
+    // or of the broker itself. Implies verify_broker.
+    std::string ca_file;
+
+    // How long a client that left something here - subscriptions or isolated
+    // instances - has to show that it is still there, after the agent lost its
+    // connection and is back. Only clients that can do that are asked. Zero:
+    // nobody is.
+    std::chrono::milliseconds presence_window = std::chrono::seconds(90);
 
     // Runs on the worker before the agent connects, e.g. to initialize a
     // library that is bound to a thread
@@ -199,6 +227,7 @@ class VrpcAgent {
     std::cout << "Broker : " << _url << std::endl;
     std::cout << "Username : " << _username << std::endl;
     std::cout << "Password : " << (_password.empty() ? "" : "***") << std::endl;
+    warn_of_connection();
     std::cout << "Connecting to message broker... " << std::flush;
 
     // setup client
@@ -210,15 +239,12 @@ class VrpcAgent {
     }
     _client->set_client_id(generate_client_id());
     _client->set_clean_session(true);
-    _client->set_keep_alive_sec(20);
+    // With pings of its own, see check_broker()
+    _client->set_keep_alive_sec(20, 0s);
     _client->set_will(mqtt::will(
         mqtt::allocate_buffer(_domain + "/" + _agent + "/__agentInfo__"),
         mqtt::allocate_buffer(make_agent_info("offline")),
         _qos | mqtt::retain::yes));
-
-#ifdef VRPC_USE_TLS
-    _client->get_ssl_context().set_verify_mode(boost::asio::ssl::verify_none);
-#endif
 
 #if OPENSSL_VERSION_NUMBER >= 0x10101000L
 
@@ -227,31 +253,12 @@ class VrpcAgent {
 
 #endif  // OPENSSL_VERSION_NUMBER >= 0x10101000L
 
-    // reconnect handler
-    boost::asio::steady_timer timer(_ioc);
-    std::function<void()> reconnect;
-    reconnect = [&] {
-      // wait 3 seconds and connect again
-      timer.expires_after(std::chrono::seconds(3));
-      timer.async_wait([&](boost::system::error_code const& ec) {
-        if (!ec) {
-          // timer fired
-          std::cout << "try connect again" << std::endl;
-          mqtt::error_code ec;
-          _client->connect(ec);  // connect again
-          if (ec) {
-            std::cout << "error " << ec.message() << std::endl;
-            reconnect();
-          }
-        }
-      });
-    };
-
     // on connection established
     _client->set_connack_handler(
         [&](bool sp, mqtt::connect_return_code connack_return_code) {
           if (connack_return_code == mqtt::connect_return_code::accepted) {
             std::cout << "[OK]" << std::endl;
+            _silence = 0;
             on_connected();
           }
           return true;
@@ -259,11 +266,16 @@ class VrpcAgent {
 
     // on subscription answered
     _client->set_suback_handler(
-        [&](packet_id_t packet_id, std::vector<mqtt::suback_return_code>) {
-          _unanswered.erase(packet_id);
-          announce();
+        [&](packet_id_t packet_id,
+            std::vector<mqtt::suback_return_code> codes) {
+          on_subscribed(packet_id, codes);
           return true;
         });
+
+    _client->set_pingresp_handler([&] {
+      _silence = 0;
+      return true;
+    });
 
     // on message arrived
     _client->set_publish_handler([&](mqtt::optional<packet_id_t> packet_id,
@@ -274,8 +286,10 @@ class VrpcAgent {
       _VRPC_DEBUG << "topic: " << topic_b << std::endl;
       _VRPC_DEBUG << "contents: " << contents << std::endl;
       const std::string topic(topic_b);
+      _silence = 0;
       try {
-        on_message(topic, std::string(contents));
+        on_message(topic, std::string(contents),
+                   pubopts.get_retain() == mqtt::retain::yes);
       } catch (const std::exception& e) {
         // Anybody may send anything, that must not end the agent
         detail::warn("ignored a malformed message on " + topic + ": " +
@@ -304,12 +318,7 @@ class VrpcAgent {
     _is_serving = true;
     std::thread mqtt_thread([&] {
       try {
-        mqtt::error_code ec;
-        _client->connect(ec);
-        if (ec) {
-          std::cout << "error " << ec.message() << std::endl;
-          reconnect();
-        }
+        connect();
         _ioc.run();
       } catch (...) {
         failure = std::current_exception();
@@ -344,7 +353,7 @@ class VrpcAgent {
       _ioc.stop();
       done->set_value();
     });
-    // A connection trial may keep the MQTT thread busy
+    // A broker that takes nothing any more may keep the MQTT thread busy
     is_done.wait_for(5s);
   }
 
@@ -393,6 +402,8 @@ class VrpcAgent {
         _broker(VrpcAgent::extract_broker_info(options.broker)),
         _qos(options.best_effort ? mqtt::qos::at_most_once
                                  : mqtt::qos::at_least_once),
+        _presence_window(options.presence_window),
+        _is_broker_verified(options.verify_broker || !options.ca_file.empty()),
         _on_worker_start(options.on_worker_start),
         _on_worker_stop(options.on_worker_stop),
         _call_timeout(options.call_timeout),
@@ -406,15 +417,19 @@ class VrpcAgent {
     }
     check_name("domain", _domain);
     check_name("agent", _agent);
-// instantiate mqtt client
 #ifdef VRPC_USE_TLS
-
-    _client = mqtt::make_tls_sync_client(_ioc, _broker.host, _broker.port);
-
+    _client = mqtt::make_tls_client(_ioc, _broker.host, _broker.port);
+    if (_is_broker_verified) {
+      verify_broker(options.ca_file);
+    } else {
+      _client->get_ssl_context().set_verify_mode(boost::asio::ssl::verify_none);
+    }
 #else
-
-    _client = mqtt::make_sync_client(_ioc, _broker.host, _broker.port);
-
+    if (_is_broker_verified) {
+      throw std::invalid_argument(
+          "Without TLS (VRPC_USE_TLS) the broker has no certificate to verify");
+    }
+    _client = mqtt::make_client(_ioc, _broker.host, _broker.port);
 #endif
     const std::weak_ptr<void> life = _life;
     vrpc::Callback::register_callback_handler([this, life](const json& j) {
@@ -433,6 +448,125 @@ class VrpcAgent {
       throw std::invalid_argument("Invalid " + what + ": " +
                                   detail::quote(name));
     }
+  }
+
+#ifdef VRPC_USE_TLS
+  // Lets the client refuse everybody but the broker
+  void verify_broker(const std::string& ca_file) {
+    auto& context = _client->get_ssl_context();
+    boost::system::error_code ec;
+    if (ca_file.empty()) {
+      context.set_default_verify_paths(ec);
+#if defined(_WIN32) && OPENSSL_VERSION_NUMBER >= 0x30200000L
+      // The default is a folder that hardly any Windows has
+      SSL_CTX_load_verify_store(context.native_handle(),
+                                "org.openssl.winstore://");
+#endif
+    } else {
+      context.load_verify_file(ca_file, ec);
+      if (ec) {
+        throw std::invalid_argument("No certificates in " +
+                                    detail::quote(ca_file) + ": " +
+                                    ec.message());
+      }
+    }
+    // A good certificate of somebody else is none
+    const std::string& host = _broker.host;
+    X509_VERIFY_PARAM* const param =
+        SSL_CTX_get0_param(context.native_handle());
+    const bool is_set =
+        !host.empty() &&
+        (is_address(host)
+             ? X509_VERIFY_PARAM_set1_ip_asc(param, host.c_str())
+             : X509_VERIFY_PARAM_set1_host(param, host.c_str(), host.size()));
+    if (!is_set) {
+      throw std::invalid_argument("No certificate can be verified for " +
+                                  detail::quote(host));
+    }
+    context.set_verify_mode(boost::asio::ssl::verify_peer);
+    context.set_verify_callback([](bool is_good,
+                                   boost::asio::ssl::verify_context& verified) {
+      if (!is_good) {
+        const int error = X509_STORE_CTX_get_error(verified.native_handle());
+        detail::warn(std::string("refused the broker's certificate: ") +
+                     X509_verify_cert_error_string(error));
+      }
+      return is_good;
+    });
+  }
+
+  static bool is_address(const std::string& host) {
+    boost::system::error_code ec;
+    boost::asio::ip::make_address(host, ec);
+    return !ec;
+  }
+#endif
+
+  // Tells what the connection does not protect from
+  void warn_of_connection() const {
+#ifdef VRPC_USE_TLS
+    if (!_is_broker_verified) {
+      detail::warn(
+          "the broker's certificate is not checked: whoever takes its place "
+          "can read and change everything (see --verify-broker)");
+    }
+#else
+    if (_broker.is_ssl) {
+      detail::warn("this agent is compiled without TLS: the connection to " +
+                   _url + " is not encrypted");
+    }
+#endif
+  }
+
+  void connect() {
+#ifdef VRPC_USE_TLS
+    auto socket = std::make_shared<Socket>(_ioc, _client->get_ssl_context());
+    // Brokers may share an address, and differ in their certificates
+    if (!is_address(_broker.host)) {
+      SSL_set_tlsext_host_name(socket->socket().native_handle(),
+                               _broker.host.c_str());
+    }
+#else
+    auto socket = std::make_shared<Socket>(_ioc);
+#endif
+    _silence = 0;
+    check_broker();
+    _client->async_connect(std::move(socket),
+                           [this](const boost::system::error_code& ec) {
+                             if (!ec) return;
+                             std::cout << "error " << ec.message() << std::endl;
+                             reconnect();
+                           });
+  }
+
+  // A trial may fail for more than one reason, that makes one more trial
+  void reconnect() {
+    _silence_timer.cancel();
+    _reconnect_timer.expires_after(3s);
+    _reconnect_timer.async_wait([this](const boost::system::error_code& ec) {
+      if (ec) return;
+      std::cout << "try connect again" << std::endl;
+      connect();
+    });
+  }
+
+  // Gives up a broker that does not say anything any more: a connection whose
+  // other end is gone without a word stays open, and one that never was
+  // answered does so, too
+  void check_broker() {
+    _silence_timer.expires_after(10s);
+    _silence_timer.async_wait([this](const boost::system::error_code& ec) {
+      if (ec) return;
+      const int patience = _client->connected() ? 2 : 0;
+      if (++_silence > patience) {
+        detail::warn("the broker does not answer");
+        // Ends whatever waits for it with an error, which leads to reconnect()
+        _client->force_disconnect();
+      } else {
+        _client->pingreq();
+      }
+      check_broker();
+    });
   }
 
   // Runs on whatever thread bound code calls back from, and must not throw
@@ -467,9 +601,21 @@ class VrpcAgent {
 
   // May be called from any thread
   void publish(const std::string& topic, const std::string& payload) {
-    boost::asio::dispatch(_ioc, [this, topic, payload]() {
-      _client->publish(topic, payload, _qos);
-    });
+    boost::asio::dispatch(
+        _ioc, [this, topic, payload]() { send(topic, payload, _qos); });
+  }
+
+  void send_retained(const std::string& topic, const std::string& payload) {
+    send(topic, payload, _qos | mqtt::retain::yes);
+  }
+
+  // Everything that is published goes through here. What comes while there is
+  // no connection is lost (protocol, TR-3), and must not get in the way of one
+  // that is being established.
+  void send(const std::string& topic,
+            const std::string& payload,
+            const mqtt::publish_options options) {
+    if (_client->connected()) _client->publish(topic, payload, options);
   }
 
   static std::string in_seconds(const std::chrono::milliseconds& duration) {
@@ -484,20 +630,78 @@ class VrpcAgent {
   }
 
   void subscribe(const std::string& topic) {
-    _unanswered.insert(_client->subscribe(topic, _qos));
+    _unanswered[_client->subscribe(topic, _qos)] = topic;
+  }
+
+  void unsubscribe(const std::string& topic) {
+    // Nor shall it be tried again
+    _refused.erase(topic);
+    for (auto& kv : _unanswered) {
+      if (kv.second == topic) kv.second.clear();
+    }
+    _client->unsubscribe(topic);
+  }
+
+  void on_subscribed(const packet_id_t packet_id,
+                     const std::vector<mqtt::suback_return_code>& codes) {
+    const auto it = _unanswered.find(packet_id);
+    if (it == _unanswered.end()) return;
+    const std::string topic = it->second;
+    _unanswered.erase(it);
+    if (topic.empty()) {
+      // Not needed any more
+    } else if (std::count(codes.begin(), codes.end(),
+                          mqtt::suback_return_code::failure) > 0) {
+      if (_refused.insert(topic).second) {
+        detail::warn("the broker refused to let the agent subscribe " + topic +
+                     ", it will be asked again");
+      }
+      retry_refused();
+    } else {
+      if (_refused.erase(topic) > 0) {
+        std::cout << "the agent may subscribe " << topic << " now" << std::endl;
+      }
+      if (_refused.empty()) _retry_delay = 1s;
+      const auto watched = _watched.find(get_parent(topic));
+      if (watched != _watched.end()) watched->second.is_audible = true;
+    }
+    announce();
+  }
+
+  // A refusal is not always final: a broker that asks somebody else for
+  // permission may refuse everything while that one is away (protocol, TR-7)
+  void retry_refused() {
+    if (_is_retrying) return;
+    _is_retrying = true;
+    _retry_timer.expires_after(_retry_delay);
+    _retry_timer.async_wait([this](const boost::system::error_code& ec) {
+      if (ec || !_client->connected()) return;
+      _is_retrying = false;
+      _retry_delay = (std::min)(2 * _retry_delay, std::chrono::seconds(30));
+      for (const auto& topic : _refused) subscribe(topic);
+    });
   }
 
   void on_connected() {
+    // The broker knows nothing of an earlier connection
     _unanswered.clear();
     _is_announced = false;
+    _refused.clear();
+    _retry_timer.cancel();
+    _is_retrying = false;
+    _retry_delay = 1s;
+    _presence_timer.cancel();
     for (const auto& topic : generate_topics()) subscribe(topic);
-    // The broker knows nothing of an earlier connection
     for (const auto& instance : LocalFactory::get_all_instances()) {
       subscribe(get_topic(instance));
     }
-    for (const auto& connection : _watched) {
+    for (auto& connection : _watched) {
+      connection.second.is_audible = false;
+      connection.second.is_silent = true;
       subscribe(get_presence_topic(connection.first));
     }
+    // What it retained of this agent, see clear_class_infos()
+    subscribe(_domain + "/" + _agent + "/+/__classInfoConcise__");
     announce();
   }
 
@@ -510,17 +714,78 @@ class VrpcAgent {
     for (const auto& klass : LocalFactory::get_classes()) {
       publish_class_infos(klass);
     }
+    check_presence();
   }
 
-  void on_message(const std::string& topic, const std::string& contents) {
+  // The will of a client that went while the agent was away is lost, and a
+  // broker that restarts sends none. Those who can are asked to show
+  // themselves, the others are kept (protocol, section 8.3).
+  void check_presence() {
+    if (_presence_window.count() <= 0) return;
+    for (auto& kv : _watched) {
+      if (!kv.second.answers_probes || !kv.second.is_audible) {
+        kv.second.is_silent = false;
+      }
+    }
+    probe(3);
+  }
+
+  void probe(const int remaining) {
+    std::vector<std::string> silent;
+    for (const auto& kv : _watched) {
+      if (kv.second.is_silent) silent.push_back(kv.first);
+    }
+    if (silent.empty()) return;
+    if (remaining == 0) {
+      for (const auto& connection : silent) on_client_offline(connection);
+      return;
+    }
+    const std::string message =
+        json{{"agent", _agent}, {"v", VRPC_PROTOCOL_VERSION}}.dump();
+    for (const auto& connection : silent) {
+      publish(connection + "/__probe__", message);
+    }
+    _presence_timer.expires_after(_presence_window / 3);
+    _presence_timer.async_wait([=](const boost::system::error_code& ec) {
+      if (!ec && _client->connected()) probe(remaining - 1);
+    });
+  }
+
+  // Whoever sends something is there. Those who answer probes say so, by naming
+  // whom they belong to.
+  void on_sign_of_life(const std::string& connection,
+                       const json& message,
+                       const char* const client_id) {
+    const auto it = _watched.find(connection);
+    if (it == _watched.end()) return;
+    it->second.is_silent = false;
+    const auto id = message.find(client_id);
+    if (id != message.end() && id->is_string() && *id != "") {
+      it->second.answers_probes = true;
+    }
+  }
+
+  void on_message(const std::string& topic,
+                  const std::string& contents,
+                  const bool is_retained) {
     const auto tokens = VrpcAgent::tokenize(topic, "/");
 
     // Special case: clientInfo message
     if (tokens.size() == 4 && tokens[3] == "__clientInfo__") {
       const auto j = json::parse(contents);
-      if (j.at("status").get<std::string>() == "offline") {
-        on_client_offline(topic.substr(0, topic.length() - 15));
+      const std::string status = j.at("status").get<std::string>();
+      const std::string connection = get_parent(topic);
+      if (status == "offline") {
+        on_client_offline(connection);
+      } else if (status == "online") {
+        on_sign_of_life(connection, j, "clientId");
       }
+      return;
+    }
+
+    if (tokens.size() == 4 && tokens[3] == "__classInfoConcise__") {
+      // Otherwise it comes from an agent that runs, usually this one
+      if (is_retained && !contents.empty()) clear_class_infos(tokens[2]);
       return;
     }
 
@@ -536,6 +801,7 @@ class VrpcAgent {
     if (!is_connection(call->sender)) {
       throw std::invalid_argument("the sender is no connection of this domain");
     }
+    on_sign_of_life(call->sender, j, "p");
     // Nothing of the request but its id (protocol, MSG-6)
     call->answer["v"] = VRPC_PROTOCOL_VERSION;
     if (j.contains("i")) call->answer["i"] = j["i"];
@@ -573,6 +839,7 @@ class VrpcAgent {
       if (call->function == "__createIsolated__" || has_subscription(j)) {
         watch(call);
       }
+      if (is_for_all(*call)) promise(*call);
       enqueue(call);
     }
   }
@@ -588,6 +855,11 @@ class VrpcAgent {
     return sender.substr(0, first) == _domain &&
            detail::is_topic_level(sender.substr(first + 1, last - first - 1)) &&
            detail::is_topic_level(id) && id != "__agentInfo__";
+  }
+
+  static bool is_for_all(const Call& call) {
+    return call.function == "__callAll__" ||
+           call.function == "__callMatching__";
   }
 
   static bool has_subscription(const json& request) {
@@ -619,9 +891,10 @@ class VrpcAgent {
   }
 
   void watch(const CallPtr& call) {
-    const auto entry = _watched.emplace(call->sender, std::set<const Call*>());
-    entry.first->second.insert(call.get());
-    if (entry.second && _client->connected()) {
+    const bool is_new = _watched.count(call->sender) == 0;
+    _watched[call->sender].calls.insert(call.get());
+    on_sign_of_life(call->sender, call->request, "p");
+    if (is_new && _client->connected()) {
       subscribe(get_presence_topic(call->sender));
     }
   }
@@ -630,14 +903,13 @@ class VrpcAgent {
   void settle(const Call& call) {
     const auto it = _watched.find(call.sender);
     if (it == _watched.end()) return;
-    it->second.erase(&call);
-    if (!it->second.empty() || LocalFactory::holds_anything(call.sender)) {
+    it->second.calls.erase(&call);
+    if (!it->second.calls.empty() ||
+        LocalFactory::holds_anything(call.sender)) {
       return;
     }
     _watched.erase(it);
-    if (_client->connected()) {
-      _client->unsubscribe(get_presence_topic(call.sender));
-    }
+    if (_client->connected()) unsubscribe(get_presence_topic(call.sender));
   }
 
   // An instance came or went. What happens while there is no connection is
@@ -647,7 +919,7 @@ class VrpcAgent {
     if (is_there) {
       subscribe(get_topic(instance));
     } else {
-      _client->unsubscribe(get_topic(instance));
+      unsubscribe(get_topic(instance));
     }
     if (!instance.is_isolated && _is_announced) {
       publish_class_infos(instance.class_name);
@@ -656,13 +928,23 @@ class VrpcAgent {
 
   void on_client_offline(const std::string& client) {
     if (_watched.erase(client) == 0) return;
-    _client->unsubscribe(get_presence_topic(client));
+    unsubscribe(get_presence_topic(client));
     // Destructors belong on the worker, too. There this comes after the calls
     // that the client sent before.
     const auto call = std::make_shared<Call>();
     call->instance = client;
     call->function = "__delete__";
     enqueue(call);
+  }
+
+  // Answers at once that the answer will follow, under the id given here: a
+  // client waits for the first one only so long (protocol, ALL-2 and CALL-6)
+  void promise(Call& call) {
+    json answer = call.answer;
+    answer["r"] = "__p__" + call.function + "-" + _process_id + "-" +
+                  std::to_string(++_promises);
+    publish(call.sender, answer.dump());
+    call.answer["i"] = answer["r"];
   }
 
   void enqueue(const CallPtr& call) {
@@ -689,37 +971,11 @@ class VrpcAgent {
     } catch (...) {
       j["e"] = "Unknown exception";
     }
-    const auto answers = encode_answers(*call);
+    const std::string answer = encode(*call);
     _VRPC_DEBUG << call->name() + " took " + in_seconds(since(started)) + ": " +
-                       answers.back()
+                       answer
                 << std::endl;
-    boost::asio::post(_ioc, [=]() { on_finished(call, answers); });
-  }
-
-  // What is published to the sender, in this order
-  std::vector<std::string> encode_answers(Call& call) {
-    const bool is_of_all =
-        call.function == "__callAll__" || call.function == "__callMatching__";
-    json& request = call.request;
-    if (!is_of_all || request.contains("e")) return {encode(call)};
-    // Clients expect a promise, that is an id under which the result follows
-    // (protocol, ALL-2 and CALL-6)
-    json promise = call.answer;
-    promise["r"] = "__p__" + call.function + "-" + _process_id + "-" +
-                   std::to_string(++_promises);
-    json result = call.answer;
-    result["i"] = promise["r"];
-    result["r"] = request["r"];
-    for (auto& entry : result["r"]) {
-      try {
-        entry.dump();
-      } catch (const std::exception& e) {
-        entry = {{"id", entry["id"]},
-                 {"err", {{"message", explain_encoding(e)}}}};
-      }
-    }
-    return {promise.dump(),
-            result.dump(-1, ' ', false, json::error_handler_t::replace)};
+    boost::asio::post(_ioc, [=]() { on_finished(call, answer); });
   }
 
   // A result that JSON can not represent (text that is not UTF-8) must reach
@@ -730,6 +986,19 @@ class VrpcAgent {
     json answer = call.answer;
     const auto result = call.request.find("r");
     if (result != call.request.end()) answer["r"] = *result;
+    if (is_for_all(call)) {
+      // One instance must not spoil what the others answer
+      for (auto& entry : answer["r"]) {
+        if (!entry.contains("val")) continue;
+        try {
+          entry["val"].dump();
+        } catch (const std::exception& e) {
+          entry = {{"id", entry["id"]},
+                   {"err", {{"message", explain_encoding(e)}}}};
+        }
+      }
+      return answer.dump(-1, ' ', false, json::error_handler_t::replace);
+    }
     try {
       return answer.dump();
     } catch (const std::exception& e) {
@@ -771,8 +1040,7 @@ class VrpcAgent {
     }
   }
 
-  void on_finished(const CallPtr& call,
-                   const std::vector<std::string>& answers) {
+  void on_finished(const CallPtr& call, const std::string& answer) {
     _current.reset();
     _overdue_timer.cancel();
     _stuck_timer.cancel();
@@ -782,7 +1050,7 @@ class VrpcAgent {
                    in_seconds(since(call->started)) +
                    ", nobody waits for it any more");
     } else if (!call->sender.empty()) {
-      for (const auto& answer : answers) publish(call->sender, answer);
+      publish(call->sender, answer);
     }
   }
 
@@ -865,8 +1133,8 @@ class VrpcAgent {
   }
 
   void publish_agent_info(const std::string& status) {
-    _client->publish(_domain + "/" + _agent + "/__agentInfo__",
-                     make_agent_info(status), _qos | mqtt::retain::yes);
+    send_retained(_domain + "/" + _agent + "/__agentInfo__",
+                  make_agent_info(status));
   }
 
   static bool parse_commandline(const std::vector<std::string>& args,
@@ -879,6 +1147,12 @@ class VrpcAgent {
             << "options: -d <domain> -a <agent> -u <user> -p <password> "
                "-b <broker> -v <version> -l <load-plugin> "
                "--bestEffort --no-bestEffort\n"
+               "  --verify-broker           connect only to a broker with a "
+               "certificate the system\n"
+               "                            trusts\n"
+               "  --ca-file <file>          trust the certificates in this "
+               "file "
+               "(PEM) instead\n"
                "  --call-timeout <seconds>  answer a call that runs longer "
                "with an error\n"
                "  --max-queued-calls <n>    refuse calls when n are waiting\n"
@@ -910,6 +1184,14 @@ class VrpcAgent {
         opts.best_effort = true;
       } else if (arg == "--no-bestEffort") {
         opts.best_effort = false;
+      } else if (arg == "--verify-broker") {
+        opts.verify_broker = true;
+      } else if (arg == "--ca-file") {
+        opts.ca_file = ++i < size ? args[i] : "";
+        if (opts.ca_file.empty()) {
+          std::cerr << arg << " needs a file with certificates" << std::endl;
+          return false;
+        }
       } else if (arg == "--call-timeout" || arg == "--stuck-after" ||
                  arg == "--max-queued-calls") {
         const double number = parse_number(++i < size ? args[i] : "");
@@ -1079,6 +1361,16 @@ class VrpcAgent {
     return pos == std::string::npos ? function : function.substr(0, pos);
   }
 
+  // Clients would list forever what an earlier version of this program offered
+  // and this one does not (protocol, AG-12)
+  void clear_class_infos(const std::string& klass) {
+    const auto classes = LocalFactory::get_classes();
+    if (std::count(classes.begin(), classes.end(), klass) > 0) return;
+    const std::string topic = _domain + "/" + _agent + "/" + klass;
+    send_retained(topic + "/__classInfo__", "");
+    send_retained(topic + "/__classInfoConcise__", "");
+  }
+
   void publish_class_infos(const std::string& klass) {
     publish_class_info(klass);
     publish_class_info_concise(klass);
@@ -1093,7 +1385,7 @@ class VrpcAgent {
     j["meta"] = LocalFactory::get_meta_data(klass);
     j["v"] = VRPC_PROTOCOL_VERSION;
     std::string t(_domain + "/" + _agent + "/" + klass + "/__classInfo__");
-    _client->publish(t, j.dump(), _qos | mqtt::retain::yes);
+    send_retained(t, j.dump());
   }
 
   void publish_class_info_concise(const std::string& klass) {
@@ -1105,7 +1397,7 @@ class VrpcAgent {
     j["v"] = VRPC_PROTOCOL_VERSION;
     std::string t(_domain + "/" + _agent + "/" + klass +
                   "/__classInfoConcise__");
-    _client->publish(t, j.dump(), _qos | mqtt::retain::yes);
+    send_retained(t, j.dump());
   }
 
   static std::vector<std::string> tokenize(const std::string& input,
@@ -1141,6 +1433,10 @@ class VrpcAgent {
   std::string get_topic(const LocalFactory::InstanceInfo& instance) const {
     return _domain + "/" + _agent + "/" + instance.class_name + "/" +
            instance.name + "/+";
+  }
+
+  static std::string get_parent(const std::string& topic) {
+    return topic.substr(0, topic.rfind('/'));
   }
 
   static std::string get_presence_topic(const std::string& connection) {

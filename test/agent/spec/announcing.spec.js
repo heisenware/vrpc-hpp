@@ -194,6 +194,57 @@ describe('An agent announces', () => {
     )
   })
 
+  it('nothing of what an earlier version offered (AG-12)', async () => {
+    const name = 'renewed'
+    const level = kind => `test/${name}/${kind}`
+    const info = className => ({ className, instances: ['old'], v: 4 })
+    const retain = { retain: true }
+    const observer = await Connection.open(broker)
+    for (const kind of ['__classInfo__', '__classInfoConcise__']) {
+      for (const klass of ['Old', 'Counter']) {
+        observer.publish(level(`${klass}/${kind}`), info(klass), retain)
+      }
+      // somebody else's
+      observer.publish(`test/another/Old/${kind}`, info('Old'), retain)
+    }
+    await observer.subscribe(`test/${name}/+/+`)
+    await observer.subscribe('test/another/+/+')
+    const before = observer.received.length
+    assert.equal(before, 6)
+    const renewed = new Agent(broker, [], { name })
+    const messages = topic =>
+      observer.on(topic).filter(it => observer.received.indexOf(it) >= before)
+    await until(
+      () => messages(level('Old/__classInfoConcise__')).length,
+      'the old one to be cleared'
+    )
+    await observer.classInfo(renewed, 'Counter', ({ instances }) => {
+      return instances.length === 0
+    })
+    // what is sent while the agent runs comes from one that runs
+    observer.publish(level('Other/__classInfoConcise__'), info('Other'), retain)
+    await wait(300)
+    for (const kind of ['__classInfo__', '__classInfoConcise__']) {
+      assert.deepEqual(messages(level(`Old/${kind}`)).map(m => m.text), [''])
+      assert.deepEqual(messages(`test/another/Old/${kind}`), [])
+      for (const { text } of messages(level(`Counter/${kind}`))) {
+        assert.notEqual(text, '')
+      }
+    }
+    assert.equal(messages(level('Other/__classInfoConcise__')).length, 1)
+    await newcomer(async later => {
+      await later.subscribe(`test/${name}/+/__classInfoConcise__`)
+      await later.subscribe(`test/${name}/+/__classInfo__`)
+      await wait(100)
+      const classes = new Set(later.received.map(({ json }) => json.className))
+      assert.ok(!classes.has('Old'))
+      assert.ok(classes.has('Counter') && classes.has('Tools'))
+    })
+    assert.doesNotMatch(renewed.log, /ignored|invalid/)
+    await observer.end()
+    await renewed.kill()
+  })
+
   const offline = {
     status: 'offline',
     hostname: os.hostname(),

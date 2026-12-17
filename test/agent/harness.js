@@ -10,6 +10,7 @@ const fs = require('fs')
 const net = require('net')
 const os = require('os')
 const path = require('path')
+const tls = require('tls')
 const mqtt = require('mqtt')
 const mqttPacket = require('mqtt-packet')
 
@@ -46,12 +47,28 @@ function freePort () {
 
 const hasMosquitto = !spawnSync('mosquitto', ['-h']).error
 
+/** Makes cert.pem and key.pem, which vouch for themselves */
+function createCertificate (dir, names) {
+  const { status, stderr } = spawnSync(
+    'openssl',
+    [
+      ...'req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=test'.split(' '),
+      ...['-addext', `subjectAltName=${names}`],
+      ...'-keyout key.pem -out cert.pem'.split(' ')
+    ],
+    { cwd: dir }
+  )
+  if (status !== 0) throw new Error(`No certificate: ${stderr}`)
+  fs.chmodSync(path.join(dir, 'key.pem'), 0o644)
+}
+
 /** A mosquitto, the installed one or else one in Docker */
 class Broker {
   /**
    * @param {Object} [options]
    * @param {Object} [options.users] Passwords by name; without, anybody may in
-   * @param {Boolean} [options.tls] Listen with TLS as well
+   * @param {String} [options.tls] Listen with TLS as well, under these names:
+   *   DNS:<host>,IP:<address>
    */
   static async create ({ users, tls } = {}) {
     const broker = new Broker()
@@ -59,7 +76,8 @@ class Broker {
     broker.tlsPort = tls && (await freePort())
     broker.url = `mqtt://127.0.0.1:${broker.port}`
     broker._dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vrpc-broker-'))
-    broker._configure(users)
+    broker.certificate = path.join(broker._dir, 'cert.pem')
+    broker._configure(users, tls)
     return broker
   }
 
@@ -69,20 +87,14 @@ class Broker {
     return broker
   }
 
-  _configure (users) {
+  _configure (users, names) {
     const inBroker = file =>
       hasMosquitto ? path.join(this._dir, file) : `/mosquitto/config/${file}`
     const listen = (port, inside) =>
       hasMosquitto ? `listener ${port} 127.0.0.1` : `listener ${inside}`
     const lines = [listen(this.port, 1883)]
     if (this.tlsPort) {
-      const { status, stderr } = spawnSync(
-        'openssl',
-        'req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost -keyout key.pem -out cert.pem'.split(' '),
-        { cwd: this._dir }
-      )
-      if (status !== 0) throw new Error(`No certificate: ${stderr}`)
-      fs.chmodSync(path.join(this._dir, 'key.pem'), 0o644)
+      createCertificate(this._dir, names)
       lines.push(
         listen(this.tlsPort, 8883),
         `certfile ${inBroker('cert.pem')}`,
@@ -162,40 +174,105 @@ class FakeBroker {
   /**
    * @param {Object} [options]
    * @param {Boolean} [options.isPatient] Grants subscriptions only when told
+   * @param {Boolean} [options.isMute] Takes connections and says nothing
+   * @param {Boolean} [options.isTls]
    */
-  static async start ({ isPatient } = {}) {
+  static async start ({ isPatient, isMute, isTls } = {}) {
     const broker = new FakeBroker()
     broker._received = []
+    broker._sockets = new Set()
+    /** Answers no subscription, see grant() */
+    broker.isPatient = isPatient
+    /** Says nothing any more */
+    broker.isMute = isMute
+    /** Which subscriptions are refused */
+    broker.refuses = topic => false
+    /** When the agent connected, and under which name it looked for a broker */
+    broker.connections = []
+    /** How long it waits before it serves a connection, in milliseconds */
+    broker.hesitation = 0
+    let serve = socket => broker._serve(socket)
+    if (isTls) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vrpc-broker-'))
+      createCertificate(dir, 'DNS:localhost')
+      const [key, cert] = ['key.pem', 'cert.pem'].map(file =>
+        fs.readFileSync(path.join(dir, file))
+      )
+      fs.rmSync(dir, { recursive: true })
+      const secure = tls.createServer({ key, cert }, serve)
+      serve = socket => secure.emit('connection', socket)
+    }
     broker._server = net.createServer(socket => {
       broker._socket = socket
-      const parser = mqttPacket.parser()
-      parser.on('packet', packet => {
-        const { cmd, messageId } = packet
-        broker._received.push(packet)
-        if (cmd === 'connect') broker._send({ cmd: 'connack', returnCode: 0 })
-        if (cmd === 'subscribe' && !isPatient) broker.grant(messageId)
-        if (cmd === 'unsubscribe') broker._send({ cmd: 'unsuback', messageId })
-      })
-      socket.on('data', data => parser.parse(data))
+      broker._sockets.add(socket)
+      broker.connections.push({ at: Date.now() })
       socket.on('error', () => {})
+      setTimeout(() => broker.isMute || serve(socket), broker.hesitation)
     })
     await new Promise(resolve => broker._server.listen(0, '127.0.0.1', resolve))
-    broker.url = `mqtt://127.0.0.1:${broker._server.address().port}`
+    const { port } = broker._server.address()
+    broker.url = `mqtt://127.0.0.1:${port}`
+    broker.tlsPort = port
     running.add(broker)
     return broker
+  }
+
+  _serve (socket) {
+    this._socket = socket
+    const connection = this.connections.length
+    this.connections[connection - 1].servername = socket.servername
+    const parser = mqttPacket.parser()
+    parser.on('packet', packet => {
+      const { cmd, messageId } = packet
+      this._received.push({
+        ...packet,
+        at: Date.now(),
+        connection
+      })
+      if (cmd === 'connect') this._send({ cmd: 'connack', returnCode: 0 })
+      if (cmd === 'subscribe' && !this.isPatient) this.grant(messageId)
+      if (cmd === 'unsubscribe') this._send({ cmd: 'unsuback', messageId })
+      if (cmd === 'pingreq') this._send({ cmd: 'pingresp' })
+    })
+    socket.on('data', data => this.isMute || parser.parse(data))
+    socket.on('error', () => {})
   }
 
   _send (packet) {
     this._socket.write(mqttPacket.generate(packet))
   }
 
-  /** The packets of one kind the agent sent, oldest first */
+  /** The packets the agent sent, all or of one kind, oldest first */
   all (cmd) {
-    return this._received.filter(packet => packet.cmd === cmd)
+    return this._received.filter(packet => !cmd || packet.cmd === cmd)
   }
 
+  /** What was published on a topic, oldest first */
+  on (topic) {
+    return this.all('publish')
+      .filter(packet => packet.topic === topic)
+      .map(({ payload, ...packet }) => {
+        const text = payload.toString()
+        return { ...packet, text, json: text && JSON.parse(text) }
+      })
+  }
+
+  /** The requests to subscribe a topic, oldest first */
+  subscriptions (topic) {
+    return this.all('subscribe').filter(({ subscriptions }) =>
+      subscriptions.some(subscription => subscription.topic === topic)
+    )
+  }
+
+  /** Answers a subscription: grants it, unless it refuses the topic */
   grant (messageId) {
-    this._send({ cmd: 'suback', messageId, granted: [0] })
+    const { subscriptions } = this.all('subscribe')
+      .reverse()
+      .find(packet => packet.messageId === messageId)
+    const granted = subscriptions.map(({ topic }) =>
+      this.refuses(topic) ? 0x80 : 0
+    )
+    this._send({ cmd: 'suback', messageId, granted })
   }
 
   /** Delivers a message to the agent */
@@ -203,9 +280,14 @@ class FakeBroker {
     this._send({ cmd: 'publish', topic, payload: JSON.stringify(payload) })
   }
 
+  /** Cuts the connection of the agent, which comes back */
+  drop () {
+    this._socket.destroy()
+  }
+
   async end () {
     running.delete(this)
-    if (this._socket) this._socket.destroy()
+    for (const socket of this._sockets) socket.destroy()
     await new Promise(resolve => this._server.close(resolve))
   }
 }
@@ -221,16 +303,22 @@ class Agent {
    * @param {String} [options.domain]
    * @param {Object} [options.env] See agent.cpp
    * @param {String} [options.tlsScheme] Connects with TLS
+   * @param {String} [options.host] How it calls the broker, with TLS
+   * @param {String} [options.name] That of an earlier one
    */
-  constructor (broker, args = [], { domain = 'test', env, tlsScheme } = {}) {
+  constructor (
+    broker,
+    args = [],
+    { domain = 'test', env, tlsScheme, host = '127.0.0.1', name } = {}
+  ) {
     const program = tlsScheme ? TEST_AGENT_TLS : TEST_AGENT
     if (!program) throw new Error('No agent to test, run test/agent/test.sh')
-    this.name = `agent${++agents}`
+    this.name = name || `agent${++agents}`
     this.domain = domain
     this.topic = `${this.domain}/${this.name}`
     this.log = ''
     const url = tlsScheme
-      ? `${tlsScheme}://127.0.0.1:${broker.tlsPort}`
+      ? `${tlsScheme}://${host}:${broker.tlsPort}`
       : broker.url
     this._process = spawn(
       program,
@@ -317,10 +405,11 @@ class Connection {
     return this.received.filter(message => message.topic === topic)
   }
 
-  publish (topic, payload) {
+  publish (topic, payload, { retain = false } = {}) {
     this._client.publish(
       topic,
-      typeof payload === 'string' ? payload : JSON.stringify(payload)
+      typeof payload === 'string' ? payload : JSON.stringify(payload),
+      { retain }
     )
   }
 

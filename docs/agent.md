@@ -23,6 +23,11 @@ struct Options {
   bool best_effort = true;
   std::string broker = "ssl://vrpc.io:8883"; // without TLS: "tcp://vrpc.io:1883"
 
+  // see "The connection"
+  bool verify_broker = false;
+  std::string ca_file;
+  std::chrono::milliseconds presence_window = std::chrono::seconds(90);
+
   // see "Calls that block"
   std::function<void()> on_worker_start;
   std::function<void()> on_worker_stop;
@@ -40,6 +45,36 @@ Simple struct holding configuration options needed for `VrpcAgent` construction.
 `<user>-<path id>@<hostname>-<platform>-cpp`. Name agents explicitly in
 production. The names of domain and agent must not contain `/`, `+`, `#`, `*` or
 control characters.
+
+## The connection
+
+With TLS the connection is encrypted, but by default **the agent does not check
+who it talks to**, and says so when it starts. Anybody on the way could take the
+broker's place, and read the password. These options prevent it:
+
+| Option | Command line | Meaning |
+| --- | --- | --- |
+| `verify_broker` | `--verify-broker` | The broker needs a valid certificate for the host name in `broker`, from an authority the system trusts. |
+| `ca_file` | `--ca-file <file>` | Trusts the certificates in this file (PEM) instead, e.g. that of a company's authority, or a broker's self-signed one. Implies `verify_broker`. |
+
+A broker that does not pass is not told anything, the log has the reason, and the
+agent tries again. What "the system trusts" is up to OpenSSL: usually the
+certificates of the distribution, and on Windows those of the Windows certificate
+store, for which OpenSSL 3.2 is needed. With an older one name a file.
+
+Whatever ends the connection, the agent connects again after three seconds. A
+broker that does not answer for 10 seconds while connecting, or for about 30
+seconds later on, counts as lost.
+
+Subscriptions a broker refuses are tried again until they are granted, after 1
+second first and every 30 seconds in the end. Until then calls to those
+functions do not arrive; the log names them.
+
+What clients leave behind - isolated instances, subscriptions - goes when they
+go. The agent does not hear of that while it has no connection itself. Once it is
+back it asks those it has something of, and lets go of it when they do not answer
+within `presence_window`. Zero turns that off. Clients that can not answer are
+never judged; vrpc-js can from 3.20.0 on.
 
 ## What an agent answers
 

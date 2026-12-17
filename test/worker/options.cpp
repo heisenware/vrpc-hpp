@@ -22,16 +22,22 @@ extern "C" int getlogin_r(char* name, size_t size) {
 }
 #endif
 
-// Collects what is printed while it lives
+// Collects what is printed while it lives, warnings included
 class Printed {
  public:
-  Printed() : _old(std::cout.rdbuf(_out.rdbuf())) {}
-  ~Printed() { std::cout.rdbuf(_old); }
+  Printed()
+      : _cout(std::cout.rdbuf(_out.rdbuf())),
+        _cerr(std::cerr.rdbuf(_out.rdbuf())) {}
+  ~Printed() {
+    std::cout.rdbuf(_cout);
+    std::cerr.rdbuf(_cerr);
+  }
   std::string text() const { return _out.str(); }
 
  private:
   std::ostringstream _out;
-  std::streambuf* _old;
+  std::streambuf* _cout;
+  std::streambuf* _cerr;
 };
 
 static std::shared_ptr<VrpcAgent> parse(
@@ -94,8 +100,8 @@ TEST_CASE("--help and --version print and create no agent") {
     CHECK_FALSE(parse({"--help"}));
     for (const auto& option :
          {"-d ", "-a ", "-u ", "-p ", "-b ", "-v ", "--bestEffort",
-          "--no-bestEffort", "--call-timeout", "--max-queued-calls",
-          "--stuck-after"}) {
+          "--no-bestEffort", "--verify-broker", "--ca-file", "--call-timeout",
+          "--max-queued-calls", "--stuck-after"}) {
       CAPTURE(option);
       CHECK(contains(printed.text(), option));
     }
@@ -121,6 +127,9 @@ TEST_CASE("the defaults are those the documentation names") {
   CHECK(options.call_timeout.count() == 0);
   CHECK(options.max_queued_calls == 0);
   CHECK(options.stuck_after.count() == 0);
+  CHECK_FALSE(options.verify_broker);
+  CHECK(options.ca_file.empty());
+  CHECK(options.presence_window == std::chrono::seconds(90));
 }
 
 TEST_CASE("a broker needs a scheme") {
@@ -131,6 +140,57 @@ TEST_CASE("a broker needs a scheme") {
     CHECK_NOTHROW(parse({"-b", std::string(scheme) + "://localhost"}));
     CHECK_NOTHROW(parse({"-b", std::string(scheme) + "://localhost:1883"}));
   }
+}
+
+#ifdef VRPC_USE_TLS
+TEST_CASE("an agent says so when it does not check the broker") {
+  const std::string warning = "certificate is not checked";
+  CHECK(contains(introduction({}), warning));
+  CHECK_FALSE(contains(introduction({"--verify-broker"}), warning));
+  VrpcAgent::Options defaults;
+  defaults.verify_broker = true;
+  CHECK_FALSE(contains(introduction({}, defaults), warning));
+}
+
+TEST_CASE("a file without certificates is an error, not a risk") {
+  for (const std::string file : {"no-such-file", "."}) {
+    CAPTURE(file);
+    CHECK_THROWS_WITH_AS(
+        parse({"-b", "ssl://localhost", "--ca-file", file}),
+        doctest::Contains(("No certificates in \"" + file + "\"").c_str()),
+        std::invalid_argument);
+  }
+}
+#else
+TEST_CASE("an agent without TLS does not pretend to have it") {
+  // Nothing but the port follows from the address
+  VrpcAgent::Options options;
+  options.agent = "agent";
+  const std::string warning = "is not encrypted";
+  const auto introduce = [&](const std::string& broker) {
+    std::shared_ptr<VrpcAgent> agent;
+    options.broker = broker;
+    options.on_worker_start = [&] { agent->end(); };
+    agent = VrpcAgent::create(options);
+    Printed printed;
+    agent->serve();
+    return printed.text();
+  };
+  CHECK(contains(introduce("ssl://127.0.0.1:1"), warning));
+  CHECK(contains(introduce("mqtts://127.0.0.1:1"), warning));
+  CHECK_FALSE(contains(introduce("tcp://127.0.0.1:1"), warning));
+  CHECK_FALSE(contains(introduce("mqtt://127.0.0.1:1"), warning));
+
+  CHECK_THROWS_AS(parse({"--verify-broker"}), std::invalid_argument);
+  CHECK_THROWS_AS(parse({"--ca-file", "cert.pem"}), std::invalid_argument);
+}
+#endif
+
+TEST_CASE("--ca-file needs a file") {
+  Printed printed;
+  CHECK_FALSE(parse({"--ca-file"}));
+  CHECK_FALSE(parse({"--ca-file", ""}));
+  CHECK(contains(printed.text(), "--ca-file needs"));
 }
 
 TEST_CASE("domain and agent have to be levels of an MQTT topic") {
