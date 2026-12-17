@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 OUT=$(mktemp -d)
 trap 'rm -rf "$OUT"' EXIT
 FAILED=0
-for test in adapter events macros; do
+for test in adapter events macros docs; do
   ${CXX:-g++} -std=c++14 -Wall -I ../../include -I .. $test.cpp "$@" \
     -pthread -o "$OUT/$test"
   echo "$test:"

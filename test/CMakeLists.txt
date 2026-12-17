@@ -21,7 +21,7 @@ function(add_test_program name source)
 endfunction()
 
 foreach(test IN ITEMS meta/nosideeffects adapter/adapter adapter/events
-                      adapter/macros worker/worker worker/options)
+                      adapter/macros adapter/docs worker/worker worker/options)
   get_filename_component(name ${test} NAME)
   add_test_program(${name} ${test}.cpp)
   add_test(NAME ${name} COMMAND ${name})

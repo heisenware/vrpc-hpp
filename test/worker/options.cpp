@@ -207,6 +207,25 @@ TEST_CASE("domain and agent have to be levels of an MQTT topic") {
   CHECK_NOTHROW(parse({"-d", "some.domain", "-a", "me@host-linux: 1"}));
 }
 
+#ifdef _WIN32
+TEST_CASE("an agent without a name gets one that tells where it runs") {
+  const std::string text = introduction({});
+  CAPTURE(text);
+  CHECK(std::regex_search(
+      text, std::regex("Agent  : unknown-\\d+@[^\\n]+-win32-cpp\\n")));
+  CHECK(introduction({}) == text);
+}
+#endif
+
+#ifndef VRPC_WITH_DL
+TEST_CASE("an agent that can not load plugins refuses to") {
+  CHECK_THROWS_WITH_AS(
+      parse({"-l", "plugin.so"}),
+      "Cannot load \"plugin.so\": compiled without VRPC_WITH_DL",
+      std::invalid_argument);
+}
+#endif
+
 #ifdef __linux__
 TEST_CASE("an agent without a name gets one that tells where it runs") {
   has_login = true;

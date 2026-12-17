@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2018 Dr. Burkhard Heisen
+
+// The agent: offers what <vrpc/adapter.hpp> has bound at an MQTT broker
+
+#ifndef VRPC_AGENT_HPP
+#define VRPC_AGENT_HPP
+
 #ifdef VRPC_USE_TLS
 #define MQTT_USE_TLS
 #endif
@@ -29,14 +37,14 @@
 #include <vrpc/json.hpp>
 #include <vrpc/mqtt.hpp>
 
-using namespace std::chrono_literals;
-
 #define VRPC_PROTOCOL_VERSION 4
 
 // What the process exits with when a call is stuck (Options::stuck_after)
 #define VRPC_EXIT_CODE_STUCK 70
 
 namespace vrpc {
+
+using namespace std::chrono_literals;
 
 /**
  * Two threads share the work, so that a bound function may block for as long
@@ -250,13 +258,13 @@ class VrpcAgent {
 #if OPENSSL_VERSION_NUMBER >= 0x10101000L
 
     SSL_CTX_set_keylog_callback(_client->get_ssl_context().native_handle(),
-                                [](SSL const*, char const* line) {});
+                                [](SSL const*, char const*) {});
 
 #endif  // OPENSSL_VERSION_NUMBER >= 0x10101000L
 
     // on connection established
     _client->set_connack_handler(
-        [&](bool sp, mqtt::connect_return_code connack_return_code) {
+        [&](bool, mqtt::connect_return_code connack_return_code) {
           if (connack_return_code == mqtt::connect_return_code::accepted) {
             std::cout << "[OK]" << std::endl;
             _silence = 0;
@@ -279,25 +287,24 @@ class VrpcAgent {
     });
 
     // on message arrived
-    _client->set_publish_handler([&](mqtt::optional<packet_id_t> packet_id,
-                                     mqtt::publish_options pubopts,
-                                     mqtt::buffer topic_b,
-                                     mqtt::buffer contents) {
-      _VRPC_DEBUG << "message received." << std::endl;
-      _VRPC_DEBUG << "topic: " << topic_b << std::endl;
-      _VRPC_DEBUG << "contents: " << contents << std::endl;
-      const std::string topic(topic_b);
-      _silence = 0;
-      try {
-        on_message(topic, std::string(contents),
-                   pubopts.get_retain() == mqtt::retain::yes);
-      } catch (const std::exception& e) {
-        // Anybody may send anything, that must not end the agent
-        detail::warn("ignored a malformed message on " + topic + ": " +
-                     e.what());
-      }
-      return true;
-    });
+    _client->set_publish_handler(
+        [&](mqtt::optional<packet_id_t>, mqtt::publish_options pubopts,
+            mqtt::buffer topic_b, mqtt::buffer contents) {
+          _VRPC_DEBUG << "message received." << std::endl;
+          _VRPC_DEBUG << "topic: " << topic_b << std::endl;
+          _VRPC_DEBUG << "contents: " << contents << std::endl;
+          const std::string topic(topic_b);
+          _silence = 0;
+          try {
+            on_message(topic, std::string(contents),
+                       pubopts.get_retain() == mqtt::retain::yes);
+          } catch (const std::exception& e) {
+            // Anybody may send anything, that must not end the agent
+            detail::warn("ignored a malformed message on " + topic + ": " +
+                         e.what());
+          }
+          return true;
+        });
 
     // on connection closed
     _client->set_close_handler([&] {
@@ -400,6 +407,7 @@ class VrpcAgent {
         _password(options.password),
         _version(options.version),
         _url(options.broker),
+        _plugin(options.plugin),
         _broker(VrpcAgent::extract_broker_info(options.broker)),
         _qos(options.best_effort ? mqtt::qos::at_most_once
                                  : mqtt::qos::at_least_once),
@@ -418,6 +426,7 @@ class VrpcAgent {
     }
     check_name("domain", _domain);
     check_name("agent", _agent);
+    if (!_plugin.empty()) load_plugin();
 #ifdef VRPC_USE_TLS
     _client = mqtt::make_tls_client(_ioc, _broker.host, _broker.port);
     if (_is_broker_verified) {
@@ -439,7 +448,8 @@ class VrpcAgent {
     LocalFactory::register_instance_handler(
         [this, life](const LocalFactory::InstanceInfo& info, bool is_there) {
           if (life.expired()) return;
-          boost::asio::post(_ioc, [=]() { on_instance(info, is_there); });
+          boost::asio::post(
+              _ioc, [this, info, is_there]() { on_instance(info, is_there); });
         });
   }
 
@@ -449,6 +459,16 @@ class VrpcAgent {
       throw std::invalid_argument("Invalid " + what + ": " +
                                   detail::quote(name));
     }
+  }
+
+  // Binds what a shared library has bound
+  void load_plugin() const {
+#if defined(VRPC_WITH_DL) && !defined(_WIN32)
+    LocalFactory::load_bindings(_plugin);
+#else
+    throw std::invalid_argument("Cannot load " + detail::quote(_plugin) +
+                                ": compiled without VRPC_WITH_DL");
+#endif
   }
 
 #ifdef VRPC_USE_TLS
@@ -747,9 +767,10 @@ class VrpcAgent {
       publish(connection + "/__probe__", message);
     }
     _presence_timer.expires_after(_presence_window / 3);
-    _presence_timer.async_wait([=](const boost::system::error_code& ec) {
-      if (!ec && _client->connected()) probe(remaining - 1);
-    });
+    _presence_timer.async_wait(
+        [this, remaining](const boost::system::error_code& ec) {
+          if (!ec && _client->connected()) probe(remaining - 1);
+        });
   }
 
   // Whoever sends something is there. Those who answer probes say so, by naming
@@ -958,7 +979,8 @@ class VrpcAgent {
     int expected = Call::waiting;
     if (!call->state.compare_exchange_strong(expected, Call::running)) return;
     const auto started = Clock::now();
-    boost::asio::post(_ioc, [=]() { on_started(call, started); });
+    boost::asio::post(_ioc,
+                      [this, call, started]() { on_started(call, started); });
     // NOTE: the json object is mutated during the call
     json& j = call->request;
     try {
@@ -976,7 +998,8 @@ class VrpcAgent {
     _VRPC_DEBUG << call->name() + " took " + in_seconds(since(started)) + ": " +
                        answer
                 << std::endl;
-    boost::asio::post(_ioc, [=]() { on_finished(call, answer); });
+    boost::asio::post(_ioc,
+                      [this, call, answer]() { on_finished(call, answer); });
   }
 
   // A result that JSON can not represent (text that is not UTF-8) must reach
@@ -1031,9 +1054,10 @@ class VrpcAgent {
     call->started = started;
     if (_call_timeout.count() > 0) {
       _overdue_timer.expires_at(started + _call_timeout);
-      _overdue_timer.async_wait([=](const boost::system::error_code& ec) {
-        if (!ec && _current == call) on_overdue(call);
-      });
+      _overdue_timer.async_wait(
+          [this, call](const boost::system::error_code& ec) {
+            if (!ec && _current == call) on_overdue(call);
+          });
     }
     if (_stuck_after.count() > 0) {
       _stuck_timer.expires_at(started + _stuck_after);
@@ -1090,7 +1114,7 @@ class VrpcAgent {
   }
 
   void wait_for_stuck(const CallPtr& call) {
-    _stuck_timer.async_wait([=](const boost::system::error_code& ec) {
+    _stuck_timer.async_wait([this, call](const boost::system::error_code& ec) {
       if (ec || _current != call) return;
       const CallInfo info{call->klass, call->instance, call->function,
                           since(call->started)};
@@ -1146,7 +1170,7 @@ class VrpcAgent {
       if (arg == "--help") {
         std::cout
             << "options: -d <domain> -a <agent> -u <user> -p <password> "
-               "-b <broker> -v <version> -l <load-plugin> "
+               "-b <broker> -v <version> -l <plugin> "
                "--bestEffort --no-bestEffort\n"
                "  --verify-broker           connect only to a broker with a "
                "certificate the system\n"
@@ -1260,7 +1284,7 @@ class VrpcAgent {
     const passwd* const user = getpwuid(geteuid());
     return user ? user->pw_name : "unknown";
 #else
-    return "unkown";
+    return "unknown";
 #endif
   }
 
@@ -1274,6 +1298,9 @@ class VrpcAgent {
     char result[PATH_MAX];
     ssize_t count = readlink("/proc/self/exe", result, PATH_MAX);
     return std::string(result, (count > 0) ? count : 0);
+#elif defined(_WIN32)
+    char result[MAX_PATH];
+    return std::string(result, GetModuleFileNameA(nullptr, result, MAX_PATH));
 #else
     return get_hostname();
 #endif
@@ -1445,3 +1472,5 @@ class VrpcAgent {
   }
 };
 }  // namespace vrpc
+
+#endif  // VRPC_AGENT_HPP

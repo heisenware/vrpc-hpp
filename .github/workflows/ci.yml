@@ -1,5 +1,7 @@
 name: CI
-on: [push, workflow_dispatch]
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
 jobs:
   # Agents and a broker, checked in plain MQTT and with the JavaScript client
   agent:
@@ -25,6 +27,14 @@ jobs:
       - run: cmake -S test -B build -DCMAKE_CXX_COMPILER=${{ matrix.compiler }} -DVRPC_USE_BUNDLED_BOOST=ON -DVRPC_WITH_TLS=${{ matrix.tls }}
       - run: cmake --build build --parallel
       - run: ctest --test-dir build --output-on-failure
+
+  # Installed and found by another project, with the bundled Boost and Ubuntu's
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libboost-dev
+      - run: ./test/package/test.sh
 
   # musl instead of glibc
   alpine:

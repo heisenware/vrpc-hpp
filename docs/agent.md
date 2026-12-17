@@ -4,7 +4,7 @@
 - Provides class: `vrpc::VrpcAgent`
 
 The `vrpc::VrpcAgent` establishes a connection to an MQTT broker and makes
-all classes and function that are bound through an `binding.cpp` file (see above)
+all classes and functions that are bound (see [Binding your code](adapter.md))
 remotely available.
 
 * * *
@@ -48,6 +48,11 @@ anything real. An agent without a name is named
 `<user>-<path id>@<hostname>-<platform>-cpp`. Name agents explicitly in
 production. The names of domain and agent must not contain `/`, `+`, `#`, `*` or
 control characters.
+
+`plugin` (`-l` on the command line) names a shared library with further bindings,
+which is loaded when the agent is created. Only on Linux, and only if compiled with
+`VRPC_WITH_DL`: in CMake `-DVRPC_WITH_DL=ON`, otherwise `-DVRPC_WITH_DL -rdynamic
+-ldl`.
 
 ## The connection
 

@@ -11,14 +11,17 @@ When adapting existing C++ code, you must tell VRPC:
 It is recommended to add the adapter code directly to the
 file that implements the `main` function.
 
-**IMPORTANT**
-Always define adapter macros and functions within the VRPC namespace, i.e.
+Put adapter macros and functions into the `vrpc` namespace:
 
 ```cpp
 namespace vrpc {
   // Adapter code goes here
 }
 ```
+
+There they always find what they need: `required()` (see below), and the types you
+expose, whatever namespace those are in. A class in a namespace is bound, and
+called by clients, with its full name: `VRPC_CTOR(plant::Axis)`.
 
 ## Adapter Macros
 
@@ -64,7 +67,14 @@ VRPC_CALLBACK(<args>)
 ```
 
 Use this macro if an argument of a function you bind reflects a callback.
-The provided arguments must match the expected signature of the callback.
+The provided arguments must match the expected signature of the callback. It stands
+for `const std::function<void(<args>)>&`. If your function takes the callback by
+value, write its type instead (through a `typedef` when there is a comma in it):
+
+```cpp
+VRPC_MEMBER_FUNCTION(Axis, void, onMove, std::function<void(double)>)
+```
+
 Functions that call back again and again are described in "Events" below.
 
 ### 5. Custom Types
@@ -74,6 +84,52 @@ VRPC_DEFINE_TYPE(<type>, <member1>, <member2>, ...)
 ```
 
 Use this macro to expose custom data types, such as structs.
+
+### 6. Enumerations
+
+An `enum` works as it is and travels as a number. To use names instead, add:
+
+```cpp
+VRPC_JSON_SERIALIZE_ENUM(Mode, {
+  {Mode::manual, "manual"},
+  {Mode::automatic, "automatic"}
+})
+```
+
+A name that is not in the list counts as the first one.
+
+### What can not be bound directly
+
+- **Inherited functions.** A macro takes the class that declares the function. To
+  offer a function of `Axis` with instances of `Machine`, bind a class of your own
+  that derives from `Machine` and has a function that calls the inherited one. For
+  `Machine`'s own functions the same holds: your class needs one for each function
+  it offers.
+- **Default arguments.** A caller has to pass every argument. An additional
+  function with fewer parameters, again in a class of your own, offers the short
+  form. Constructors need no such class: repeat `VRPC_CTOR` with fewer arguments.
+- **Pointers and references to objects.** Results and arguments travel as copies.
+  For a `std::shared_ptr` as result, provide a `to_json` function before the macros
+  that need it (see "Adapting custom data types" for `Job` itself):
+
+  ```cpp
+  void to_json(json& j, const std::shared_ptr<Job>& job) {
+    j = job ? json(*job) : json();  // null when there is none
+  }
+  ```
+- **More than six arguments.** Use a custom type for them.
+
+```cpp
+// offers what Machine inherits, and moveTo(position) next to
+// moveTo(position, speed)
+class Robot : public Machine {
+ public:
+  using Machine::Machine;
+  std::string name() const { return Machine::name(); }
+  void moveTo(double position) { Machine::moveTo(position); }
+  void moveTo(double position, double speed) { Machine::moveTo(position, speed); }
+};
+```
 
 ## What a caller may send
 
@@ -100,8 +156,10 @@ VRPC_STATIC_FUNCTION(Scale, std::string, weigh, double)
 overload that is registered last is called. Callers see such overloads as one
 function, `weigh-number`.
 
-When no overload takes the arguments, the error names those there are:
-`Could not find function: weigh-string, there is weigh-number`.
+When no overload takes the arguments, the error names those there are, with the
+types of all their arguments: `Could not find function: weigh-string, there is
+weigh-number`. `moveTo-number, there is moveTo-number:number` means that the second
+number is missing.
 
 ### Instance names
 
@@ -111,7 +169,9 @@ character, or is the name of a class. Instances your own program creates through
 
 ## Shared and isolated instances
 
-A client creates an instance either shared or isolated:
+A client creates an instance either shared or isolated, in JavaScript with
+`client.create({ agent, className, instance, args, isIsolated })`. Without the name
+`instance` it gets a random one, without `isIsolated` it is shared:
 
 - A **shared** instance is there for every client and is listed. Creating it
   again answers its name and changes nothing.
@@ -158,7 +218,8 @@ You may want to add function and parameter documentation to the bound functions
 in order to help other users to understand how your API works.
 
 This also is the only way to tell others about the **default values** of
-arguments. They are documentation: a caller still has to pass every argument.
+arguments. They are documentation: a caller still has to pass every argument (see
+"What can not be bound directly").
 
 Use a `_X` suffix to the binding macro which then allows for the following input:
 
@@ -190,9 +251,12 @@ VRPC_MEMBER_FUNCTION_X(
 )
 ```
 
-**NOTE** Whenever your are using the `_X` suffix you must fully document the
-return value, the function and each argument. There is no possibility to skip
-any documentation information.
+**NOTE** Whenever you are using the `_X` suffix you must fully document the
+return value, the function and each argument. Use `""` where there is nothing to
+say, e.g. for the result of a function that returns `void`.
+
+Clients that want it get all this with the description of the class. In JavaScript
+that is `meta` in the `class` event of a client made with `requiresSchema: true`.
 
 A const member function takes `VRPC_CONST_MEMBER_FUNCTION_X` with the same
 arguments.

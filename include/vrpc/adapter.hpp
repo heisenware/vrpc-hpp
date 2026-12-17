@@ -12,12 +12,12 @@ __\/\\\_______\/\\\__/\\\///////\\\___\/\\\/////////\\\____/\\\////////__
 
 Non-intrusively binds any C++ code and provides access in form of asynchronous
 remote procedural callbacks (RPC).
-Author: Dr. Burkhard C. Heisen (https://github.com/heisenware/vrpc-hpp)
+Author: Dr. Burkhard Heisen (https://github.com/heisenware/vrpc-hpp)
 
 
 Licensed under the MIT License <http://opensource.org/licenses/MIT>.
-Copyright (c) 2018 - 2021 Dr. Burkhard C. Heisen
-<burkhard.heisen@heisenware.com>.
+SPDX-License-Identifier: MIT
+Copyright (c) 2018 Dr. Burkhard Heisen <burkhard.heisen@heisenware.com>.
 
 Permission is hereby  granted, free of charge, to any  person obtaining a copy
 of this software and associated  documentation files (the "Software"), to deal
@@ -90,11 +90,11 @@ namespace vrpc {
 
 template <typename R, typename... Args>
 struct adl_serializer<std::function<R(Args...)>> {
-  static void to_json(json& j, const std::function<R(Args...)>& func) {
+  static void to_json(json& j, const std::function<R(Args...)>&) {
     j = std::string();  // Callbacks expect a string id as argument signature
   }
 
-  static void from_json(const json& j, std::function<R(Args...)>& func) {}
+  static void from_json(const json&, std::function<R(Args...)>&) {}
 };
 }  // namespace vrpc
 
@@ -450,8 +450,7 @@ struct unpack_impl<I, A> {
             typename std::enable_if<std::is_reference<T>::value &&
                                         !is_std_function<T>::value,
                                     int>::type = 0>
-  static std::tuple<no_ref_no_const<T>> unpack(json& j,
-                                               const CallContext& context) {
+  static std::tuple<no_ref_no_const<T>> unpack(json& j, const CallContext&) {
     return std::make_tuple(get_checked<no_ref_no_const<T>>(j["a"][I]));
   }
 
@@ -459,13 +458,13 @@ struct unpack_impl<I, A> {
             typename std::enable_if<!std::is_reference<T>::value &&
                                         !is_std_function<T>::value,
                                     int>::type = 0>
-  static std::tuple<T> unpack(json& j, const CallContext& context) {
+  static std::tuple<T> unpack(json& j, const CallContext&) {
     return std::make_tuple(get_checked<T>(j["a"][I]));
   }
 
   template <typename T = A,
             typename std::enable_if<is_std_function<T>::value, int>::type = 0>
-  static auto unpack(json& j, const CallContext& context) {
+  static auto unpack(json&, const CallContext& context) {
     return std::make_tuple(
         CallbackT<no_ref_no_const<T>>::make(context.get_emitter(I)));
   }
@@ -620,7 +619,7 @@ namespace detail {
 
 template <std::size_t I = 0, typename... Args>
 inline typename std::enable_if<I == sizeof...(Args), void>::type get_signature(
-    const std::string& signature,
+    const std::string&,
     const std::tuple<Args...>&) {
   // end recursion
 }
@@ -1040,7 +1039,7 @@ struct param {
     j["description"] = description;
   }
   param(const std::string& name,
-        const required& default_value,
+        const required&,
         const std::string& description) {
     // json tmp{{"t", type()}};
     // j["type"] = tmp["t"].type_name();
@@ -1379,6 +1378,7 @@ class LocalFactory {
                                std::string(dlerror()));
     }
 #else
+    (void)path;
     _VRPC_DEBUG << "Ignored call, dynamic loading is disabled" << std::endl;
 #endif
   }

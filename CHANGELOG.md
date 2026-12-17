@@ -20,6 +20,8 @@ This version speaks protocol 4 of VRPC, as vrpc-js does since 3.15.0. Clients of
 - **Clients that leave while the agent has no connection are noticed**: their isolated instances and subscriptions used to stay forever. Once it is back the agent asks clients whether they are still there, and gives them 90 seconds (`presence_window`). Needs clients that can answer, vrpc-js from 3.20.0 on.
 - **Refused subscriptions are tried again** until the broker grants them, and reported. An agent whose broker could not check permissions for a moment looked online and did not answer until its next connect.
 - **A const member function declares that calling it changes nothing**: its meta data carries `"nosideeffects": true` (VRPC protocol, section 16.3), by the language's own promise - `VRPC_CONST_MEMBER_FUNCTION`, `VRPC_VOID_MEMBER_FUNCTION_CONST` and the documented variant alike. An overload of the same signature that is not const takes the declaration back. A broker that reads class infos can then let a connection call exactly such functions.
+- **`find_package(vrpc)` works** after an installation, as the CMake file has always said. The bundled Boost is not installed when the system's is used, and projects that contain vrpc-hpp do not install it along with themselves (`VRPC_INSTALL`).
+- **The agent's option `-l` (`plugin`) loads a plugin**: it was listed but had no effect. Needs Linux and `VRPC_WITH_DL`, an agent without refuses the option.
 - **`VRPC_CONST_MEMBER_FUNCTION_X`**: a const member function with documentation. The variants existed inside the header, but no public macro reached them.
 - **`VRPC_SIDE_EFFECTS(Klass, Function)`**: for a const member function that acts nonetheless - on a device behind a pointer member, say - no overload of the name is declared.
 - **A call that blocks does not take the agent offline any more** (#4): a bound function ran on the thread that also keeps the MQTT connection. One that took longer than the keepalive lost the connection, and its caller never got an answer. MQTT has a thread of its own now. Bound code still runs on the thread that calls `serve()`, one call at a time, so libraries that are bound to a thread work as before.
@@ -33,6 +35,9 @@ This version speaks protocol 4 of VRPC, as vrpc-js does since 3.15.0. Clients of
 
 - **The default broker is `broker.hivemq.com`**, as in vrpc-js: `vrpc.io` is no broker any more, an agent without `-b` never connected. It is a public one, for trying things: anybody can call an agent there.
 - The agent does not print its password any more when it starts.
+- **Of the system's Boost only the headers are needed**, 1.71 or newer. CMake asked for compiled libraries nobody used, and took the bundled Boost without them.
+- **Unnamed agents on Windows have another name**: `unknown-` instead of `unkown-`, and a number that tells the programs of a computer apart. Two of them used to push each other off the broker.
+- `<vrpc/agent.hpp>` does not put `std::chrono_literals` into the global namespace any more. Code that writes `30s` outside the `vrpc` namespace has to do that itself.
 - With TLS the agent tells the host name it looks for (SNI), which brokers behind a shared address need.
 - An agent without TLS warns when the broker's address says `ssl://` or `mqtts://`: its connection is not encrypted.
 - `--version` prints the version of the library. It always printed 3.0.0.
@@ -51,6 +56,9 @@ This version speaks protocol 4 of VRPC, as vrpc-js does since 3.15.0. Clients of
 
 ### Fixed
 
+- **`<vrpc/agent.hpp>` can be included more than once** in a file.
+- The headers of this library compile without warnings with `-Wall -Wextra -Wpedantic`, with C++20 as well.
+- The license of Boost and mqtt_cpp is included, as it asks for.
 - **The macros work with Visual Studio** as they do elsewhere. The forms that name the number of their arguments, e.g. `_VRPC_MEMBER_FUNCTION_5`, are not needed any more, and still work.
 - **A broker that fell silent kept the agent offline**: a connection that ended without a word - an unplugged cable, a firewall - was not noticed for minutes, if at all, and one that was accepted but never answered not at all. The agent connects anew now.
 - **Classes of an earlier version stayed visible**: when a program does not offer a class any more, its description is removed from the broker.
@@ -76,6 +84,39 @@ This version speaks protocol 4 of VRPC, as vrpc-js does since 3.15.0. Clients of
 - **`--no-bestEffort` read an uninitialized value**: it stands for QoS 1 now.
 - **Callbacks from another thread wrote to the connection unsynchronized**: the MQTT thread sends them now.
 - **A documented function with four or more parameters did not compile**: the fourth parameter's name was spelled `A4NAme` in the `_X` macros.
+
+## [3.1.3] - 2026-06-09
+
+### Fixed
+
+- Compilation on Windows
+
+## [3.1.2] - 2026-06-09
+
+### Fixed
+
+- Compilation, which 3.1.1 had broken
+
+## [3.1.1] - 2026-06-09
+
+### Changed
+
+- The compiler attribute `used` is gone, which Visual Studio does not know
+
+## [3.1.0] - 2026-06-09
+
+### Added
+
+- Integration via CMake, and a bundled Boost
+
+### Changed
+
+- The headers are in `include/vrpc`
+- Adapted to vrpc-js
+
+### Fixed
+
+- Compilation problems on Windows
 
 ## [1.0.0] - Sep 29 2025
 

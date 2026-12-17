@@ -5,10 +5,10 @@
   "private": true,
   "license": "MIT",
   "engines": {
-    "node": ">=20"
+    "node": "^20.19.0 || >=22.12.0"
   },
   "dependencies": {
-    "mocha": "^11.0.0",
+    "mocha": "^12.0.3",
     "mqtt": "^5.0.0",
     "mqtt-packet": "^9.0.0",
     "vrpc": "^3.21.0"

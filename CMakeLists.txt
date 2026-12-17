@@ -54,37 +54,32 @@ target_include_directories(vrpc INTERFACE
 # ------------------------------------------------------------------------------
 # 3. Boost Dependency Resolution
 # ------------------------------------------------------------------------------
-# We bundle a minimal version of Boost for convenience. However, to avoid ODR
-# (One Definition Rule) violations and ABI conflicts, we attempt to use the
-# user's system-installed Boost first. Users can force the bundled version via
-# the VRPC_USE_BUNDLED_BOOST option.
+# We bundle the Boost headers vrpc needs. To avoid that two versions of Boost end
+# up in one program, the system's Boost is used if there is one. Only its headers
+# are needed, no compiled library. Users can force the bundled version via the
+# VRPC_USE_BUNDLED_BOOST option.
 
 option(VRPC_USE_BUNDLED_BOOST "Force vrpc-hpp to use its internal bundled Boost headers" OFF)
 
 if(NOT VRPC_USE_BUNDLED_BOOST)
-    # Attempt to find the system Boost. We search for the specific compiled components
-    # that vrpc relies on under the hood (system, filesystem, atomic).
-    find_package(Boost COMPONENTS system filesystem atomic QUIET)
+    if(POLICY CMP0167)
+        # Boost brings its own package configuration since 1.70
+        cmake_policy(SET CMP0167 NEW)
+    endif()
+    find_package(Boost 1.71 QUIET)
 endif()
 
 if(Boost_FOUND AND NOT VRPC_USE_BUNDLED_BOOST)
     message(STATUS "vrpc-hpp: Using system-installed Boost ${Boost_VERSION}")
-
-    # Link against the system Boost targets.
-    # Boost::boost is the header-only target, the rest are compiled libraries.
-    target_link_libraries(vrpc INTERFACE
-        Boost::boost
-        Boost::system
-        Boost::filesystem
-        Boost::atomic
-    )
+    set(VRPC_USES_SYSTEM_BOOST ON)
+    target_link_libraries(vrpc INTERFACE Boost::boost)
 else()
     message(STATUS "vrpc-hpp: Using internal bundled Boost headers")
+    set(VRPC_USES_SYSTEM_BOOST OFF)
 
     # Expose the bundled boost directory so <boost/...> includes resolve correctly.
-    # Note: Because this is an INTERFACE target, any user linking against vrpc::vrpc
-    # automatically inherits this include path.
-    target_include_directories(vrpc INTERFACE
+    # As the headers of a system library, they cause no warnings in your project.
+    target_include_directories(vrpc SYSTEM INTERFACE
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/vrpc/boost>
         $<INSTALL_INTERFACE:include/vrpc/boost>
     )
@@ -108,13 +103,15 @@ if(VRPC_WITH_TLS)
     message(STATUS "vrpc-hpp: TLS support ENABLED")
 endif()
 
-# Feature: Dynamic Plugin Loading (VRPC_WITH_DL)
+# Feature: Dynamic Plugin Loading (VRPC_WITH_DL), the agent's option -l
 option(VRPC_WITH_DL "Enable dynamic plugin loading support" OFF)
 if(VRPC_WITH_DL AND NOT WIN32)
     target_compile_definitions(vrpc INTERFACE VRPC_WITH_DL)
 
     # On Linux/macOS, we must link against libdl
     target_link_libraries(vrpc INTERFACE ${CMAKE_DL_LIBS})
+    # A plugin registers with the program that loads it, and has to find it
+    target_link_options(vrpc INTERFACE -rdynamic)
     message(STATUS "vrpc-hpp: Dynamic loading (DL) support ENABLED")
 endif()
 
@@ -133,22 +130,50 @@ target_link_libraries(vrpc INTERFACE Threads::Threads)
 
 
 # ------------------------------------------------------------------------------
-# 5. System Installation Rules (Optional but highly recommended)
+# 5. System Installation Rules
 # ------------------------------------------------------------------------------
-# These rules allow users to run `make install` or `cmake --install .` and
-# properly copies the headers to their system (e.g. /usr/local/include).
+# `cmake --install .` copies the headers and a package configuration, so that
+# `find_package(vrpc)` works. A project that merely contains vrpc does not want to
+# install it, therefore this is on only when vrpc itself is being built.
 
-include(GNUInstallDirs)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(VRPC_IS_TOP_LEVEL ON)
+else()
+    set(VRPC_IS_TOP_LEVEL OFF)
+endif()
+option(VRPC_INSTALL "Create install rules for vrpc-hpp" ${VRPC_IS_TOP_LEVEL})
 
-# Install the headers
-install(DIRECTORY include/vrpc
-    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-)
+if(VRPC_INSTALL)
+    include(GNUInstallDirs)
+    include(CMakePackageConfigHelpers)
 
-# Export the CMake targets so users can use `find_package(vrpc)`
-install(TARGETS vrpc EXPORT vrpcTargets)
-install(EXPORT vrpcTargets
-    FILE vrpcTargets.cmake
-    NAMESPACE vrpc::
-    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/vrpc
-)
+    # Whoever uses the system's Boost does not need ours
+    if(VRPC_USES_SYSTEM_BOOST)
+        install(DIRECTORY include/vrpc DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+            PATTERN "boost" EXCLUDE)
+    else()
+        install(DIRECTORY include/vrpc DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    endif()
+
+    set(VRPC_CMAKE_DIR ${CMAKE_INSTALL_LIBDIR}/cmake/vrpc)
+    install(TARGETS vrpc EXPORT vrpcTargets)
+    install(EXPORT vrpcTargets
+        FILE vrpcTargets.cmake
+        NAMESPACE vrpc::
+        DESTINATION ${VRPC_CMAKE_DIR}
+    )
+    configure_package_config_file(cmake/vrpcConfig.cmake.in
+        ${CMAKE_CURRENT_BINARY_DIR}/vrpcConfig.cmake
+        INSTALL_DESTINATION ${VRPC_CMAKE_DIR}
+    )
+    write_basic_package_version_file(
+        ${CMAKE_CURRENT_BINARY_DIR}/vrpcConfigVersion.cmake
+        COMPATIBILITY SameMajorVersion
+        ARCH_INDEPENDENT
+    )
+    install(FILES
+        ${CMAKE_CURRENT_BINARY_DIR}/vrpcConfig.cmake
+        ${CMAKE_CURRENT_BINARY_DIR}/vrpcConfigVersion.cmake
+        DESTINATION ${VRPC_CMAKE_DIR}
+    )
+endif()

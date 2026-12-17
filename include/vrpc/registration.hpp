@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2018 Dr. Burkhard Heisen
+
 // What a function returns that keeps a listener and can let go of it again.
 // Needs nothing else of this library, so that any class can use it.
 

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2018 Dr. Burkhard Heisen
+
 // Who listens to the events of bound code (protocol, section 12)
 
 #ifndef VRPC_EVENTS_HPP
