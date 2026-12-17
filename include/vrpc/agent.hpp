@@ -13,7 +13,15 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <set>
+#include <stdexcept>
 #include <thread>
+
+#ifdef __linux__
+#include <limits.h>
+#include <pwd.h>
+#include <unistd.h>
+#endif
 
 #include <vrpc/adapter.hpp>
 #include <vrpc/json.hpp>
@@ -93,6 +101,11 @@ class VrpcAgent {
 
   using packet_id_t =
       typename std::remove_reference_t<decltype(*_client)>::packet_id_t;
+
+  // Subscriptions the broker did not answer yet, and whether the agent told
+  // that it is online
+  std::set<packet_id_t> _unanswered;
+  bool _is_announced = false;
 
   std::function<void()> _on_worker_start;
   std::function<void()> _on_worker_stop;
@@ -235,6 +248,14 @@ class VrpcAgent {
             std::cout << "[OK]" << std::endl;
             on_connected();
           }
+          return true;
+        });
+
+    // on subscription answered
+    _client->set_suback_handler(
+        [&](packet_id_t packet_id, std::vector<mqtt::suback_return_code>) {
+          _unanswered.erase(packet_id);
+          announce();
           return true;
         });
 
@@ -401,6 +422,11 @@ class VrpcAgent {
 
   // May be called from any thread
   void publish(const std::string& topic, const std::string& payload) {
+    // The id of an event is the choice of whoever asked for it
+    if (!detail::is_topic(topic)) {
+      warn("can not publish to " + detail::quote(topic) + ", it is no topic");
+      return;
+    }
     boost::asio::dispatch(_ioc, [this, topic, payload]() {
       _client->publish(topic, payload, _qos);
     });
@@ -421,27 +447,37 @@ class VrpcAgent {
                                                                  start);
   }
 
+  void subscribe(const std::string& topic) {
+    _unanswered.insert(_client->subscribe(topic, _qos));
+  }
+
   void on_connected() {
-    publish_agent_info();
-    for (const auto& topic : generate_topics()) {
-      _client->subscribe(topic, _qos);
-    }
+    _unanswered.clear();
+    _is_announced = false;
+    for (const auto& topic : generate_topics()) subscribe(topic);
     // The broker knows nothing of an earlier connection: instances that were
     // created since are to be subscribed again
-    const auto& classes = LocalFactory::get_classes();
-    for (const auto& klass : classes) {
+    for (const auto& klass : LocalFactory::get_classes()) {
       for (const auto& instance : LocalFactory::get_instances(klass)) {
         subscribe_to_instance(klass, instance);
       }
     }
     for (const auto& client : _isolated_instances) {
-      _client->subscribe(client.first + "/__clientInfo__", _qos);
+      subscribe(client.first + "/__clientInfo__");
       for (const auto& p : client.second) {
         subscribe_to_instance(p.second, p.first);
       }
     }
-    // Publish class information
-    for (const auto& klass : classes) {
+    announce();
+  }
+
+  // Tells that the agent is online as soon as it can be called (protocol,
+  // AG-1): clients act on that at once, and a call nobody subscribed is lost
+  void announce() {
+    if (_is_announced || !_unanswered.empty()) return;
+    _is_announced = true;
+    publish_agent_info();
+    for (const auto& klass : LocalFactory::get_classes()) {
       publish_class_info(klass);
       publish_class_info_concise(klass);
     }
@@ -468,6 +504,9 @@ class VrpcAgent {
     call->request = json::parse(contents);
     json& j = call->request;
     call->sender = j.at("s").get<std::string>();
+    if (!detail::is_topic(call->sender)) {
+      throw std::invalid_argument("the sender is no topic");
+    }
     call->id = j.value("i", json());
     call->klass = tokens[2];
     call->instance = tokens[3];
@@ -762,7 +801,7 @@ class VrpcAgent {
   }
 
   static BrokerInfo extract_broker_info(const std::string& broker) {
-    const size_t pos1 = broker.find_first_of("://");
+    const size_t pos1 = broker.find("://");
     if (pos1 == std::string::npos) {
       throw std::runtime_error(
           "Missing scheme in broker url (use e.g. mqtts://<hostname>)");
@@ -793,11 +832,13 @@ class VrpcAgent {
   static std::string get_username() {
 #ifdef __linux__
     char username[LOGIN_NAME_MAX];
-    getlogin_r(username, LOGIN_NAME_MAX);
+    if (getlogin_r(username, LOGIN_NAME_MAX) == 0) return username;
+    // Nobody logs in to a container or to run a service
+    const passwd* const user = getpwuid(geteuid());
+    return user ? user->pw_name : "unknown";
 #else
-    std::string username("unkown");
+    return "unkown";
 #endif
-    return std::string(username);
   }
 
   static std::string get_current_path_id() {
@@ -816,9 +857,10 @@ class VrpcAgent {
   }
 
   static std::string get_hostname() {
-    char hostname[64];
-    gethostname(hostname, 64);
-    return std::string(hostname);
+    // Stays terminated whatever happens to it
+    char hostname[256] = {};
+    gethostname(hostname, sizeof(hostname) - 1);
+    return hostname;
   }
 
   static std::string get_platform() {
@@ -939,7 +981,7 @@ class VrpcAgent {
       function = VrpcAgent::remove_signature(function);
       const std::string topic(_domain + "/" + _agent + "/" + klass + "/" +
                               instance + "/" + function);
-      _client->subscribe(topic, _qos);
+      subscribe(topic);
       _VRPC_DEBUG << "Subscribed to new topic: " << topic << std::endl;
     }
   }
@@ -964,7 +1006,7 @@ class VrpcAgent {
       it->second.insert({instance, klass});
     } else {  // new client
       _isolated_instances[client_id].insert({instance, klass});
-      _client->subscribe(client_id + "/__clientInfo__", _qos);
+      subscribe(client_id + "/__clientInfo__");
     }
     _VRPC_DEBUG << "Tracking lifetime of client: " << client_id << std::endl;
   }

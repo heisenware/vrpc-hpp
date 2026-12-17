@@ -24,7 +24,7 @@ describe('The JavaScript client', () => {
     }
     await client.connect()
     const isThere = agent =>
-      client.getAvailableClasses({ agent: agent.name }).length === 4
+      client.getAvailableClasses({ agent: agent.name }).length === 5
     await until(() => isThere(first) && isThere(second), 'both agents')
   })
   after(async () => {
@@ -57,7 +57,8 @@ describe('The JavaScript client', () => {
         'Counter',
         'Device',
         'Echo',
-        'Process'
+        'Process',
+        'Tools'
       ])
     }
     const where = { agent: first.name, className: 'Device' }
@@ -68,6 +69,16 @@ describe('The JavaScript client', () => {
       'name',
       'ping'
     ])
+  })
+
+  it('calls a class that has nothing to create', async () => {
+    const value = await client.callStatic({
+      agent: first.name,
+      className: 'Tools',
+      functionName: 'twice',
+      args: [4]
+    })
+    assert.equal(value, 8)
   })
 
   it('calls static functions', async () => {

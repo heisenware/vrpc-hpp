@@ -9,10 +9,9 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Added
 
-- **A const member function declares that calling it changes nothing**: its meta data carries `"nosideeffects": true` (VRPC protocol, section 16.3), by the language's own promise - `VRPC_CONST_MEMBER_FUNCTION`, `VRPC_VOID_MEMBER_FUNCTION_CONST` and the documented variant alike. A broker that reads class infos can then let a connection call exactly such functions.
+- **A const member function declares that calling it changes nothing**: its meta data carries `"nosideeffects": true` (VRPC protocol, section 16.3), by the language's own promise - `VRPC_CONST_MEMBER_FUNCTION`, `VRPC_VOID_MEMBER_FUNCTION_CONST` and the documented variant alike. An overload of the same signature that is not const takes the declaration back. A broker that reads class infos can then let a connection call exactly such functions.
 - **`VRPC_CONST_MEMBER_FUNCTION_X`**: a const member function with documentation. The variants existed inside the header, but no public macro reached them.
 - **`VRPC_SIDE_EFFECTS(Klass, Function)`**: for a const member function that acts nonetheless - on a device behind a pointer member, say - no overload of the name is declared.
-
 - **A call that blocks does not take the agent offline any more** (#4): a bound function ran on the thread that also keeps the MQTT connection. One that took longer than the keepalive lost the connection, and its caller never got an answer. MQTT has a thread of its own now. Bound code still runs on the thread that calls `serve()`, one call at a time, so libraries that are bound to a thread work as before.
 - **`call_timeout`** (`--call-timeout`): a call that runs longer is answered with an error. Until it returns, other calls are answered as busy instead of waiting behind it.
 - **`max_queued_calls`** (`--max-queued-calls`): how many calls may wait.
@@ -24,9 +23,19 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 - The agent does not print its password any more when it starts.
 - `--version` prints the version of the library. It always printed 3.0.0.
+- **A number that does not fit its parameter is an error**: 3000000000 arrived as -1294967296 at an `int`, and 1.9 as 1. This holds within containers and types of `VRPC_DEFINE_TYPE`, too. 2.0 still is a 2.
+- **An instance can not be named like a class** (protocol, TOP-4), and not with `/`, `+`, `#` or a control character: creating it is answered with an error. Deleting an instance that was named like a class made the class unreachable until the agent was restarted.
+- **A broker needs its scheme**, also with a port: `localhost:1883` connected to another host than `localhost`.
 
 ### Fixed
 
+- **The macros work with Visual Studio** as they do elsewhere. The forms that name the number of their arguments, e.g. `_VRPC_MEMBER_FUNCTION_5`, are not needed any more, and still work.
+- **An instance named `#` took the agent offline**, as did every other name that can not be part of an MQTT topic, and a request from a sender that is none.
+- **The agent announced itself before it could be called**: calls sent at once were lost. It waits until the broker has answered all subscriptions now.
+- **Overloads for `int` and `double` replaced each other**: the value decides now, 1 goes to the `int` and 1.5 to the `double`. The same holds for other overloads JSON has one type for, e.g. `std::vector<int>` and `std::vector<std::string>`.
+- **A class with nothing but static functions was not offered.**
+- **A callback without arguments** sent `null` instead of an empty list, as did the meta data of a documented function without parameters. A class without documentation has an empty object as meta data.
+- **The default agent name was random without a login**, e.g. in a container or a service. It names the user the agent runs as now.
 - **A constructor that throws ended the agent**: the caller gets the error now.
 - **A result that is not UTF-8 ended the agent**, e.g. an umlaut in ISO 8859-1: the caller gets an error now.
 - **A malformed message ended the agent**: it is ignored with a warning now.

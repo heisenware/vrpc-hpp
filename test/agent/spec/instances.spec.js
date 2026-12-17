@@ -135,20 +135,20 @@ describe('Instances', () => {
     }
   })
 
-  context('with a name that means something in MQTT', () => {
+  context('with a name that can not be part of a topic', () => {
     // Each has an agent of its own: it may not survive the one before
-    for (const name of ['#', 'x#', 'x+', '+']) {
-      it(`do not harm the agent: ${name}`, async () => {
+    for (const name of ['#', 'x#', 'x+', '+', 'x/y', '', '\n', '\0']) {
+      it(`are refused: ${JSON.stringify(name)}`, async () => {
         const victim = new Agent(broker)
         await connection.ready(victim)
         await connection.call(victim, 'Counter/__createShared__', ['good'])
-        connection.publish(
-          `${victim.topic}/Counter/__static__/__createShared__`,
-          { a: [name], i: 'x', s: connection.id }
+        await assert.rejects(
+          connection.call(victim, 'Counter/__createShared__', [name], {
+            ms: 2000
+          }),
+          { message: `Invalid instance name: ${JSON.stringify(name)}` }
         )
-        await wait(1000)
-        const statuses = connection.statuses(victim)
-        assert.deepEqual(statuses, ['online'], 'it lost its connection')
+        assert.deepEqual(connection.statuses(victim), ['online'])
         // and every call is executed once
         for (const value of [1, 2, 3]) {
           assert.equal(
@@ -159,5 +159,11 @@ describe('Instances', () => {
         await victim.kill()
       })
     }
+  })
+
+  it('can not be named like a class', async () => {
+    await assert.rejects(create(connection, 'Shared', 'Echo'), {
+      message: 'Invalid instance name: "Echo" is the name of a class'
+    })
   })
 })

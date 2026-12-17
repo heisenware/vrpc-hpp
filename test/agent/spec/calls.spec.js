@@ -115,6 +115,9 @@ describe('A call', () => {
       })
       await assert.rejects(connection.call(agent, 'Counter/next', []))
       await assert.rejects(connection.call(agent, 'Counter/next', { x: 1 }))
+      await assert.rejects(connection.call(agent, 'Counter/next', [1.5]), {
+        message: /^1\.5 does not fit/
+      })
     })
 
     it('when JSON can not represent the result', async () => {
@@ -150,6 +153,26 @@ describe('A call', () => {
       await assertUnharmed()
       connection.publish(topic(), { a: [1], i: 1, s: 'test/#' })
       await assertUnharmed()
+      connection.publish(topic(), { a: [1], i: 1, s: 'test/\n/x' })
+      await assertUnharmed()
+      // whose presence the agent would subscribe to
+      connection.publish(`${agent.topic}/Counter/__static__/__createIsolated__`, {
+        a: ['nobodys'],
+        i: 1,
+        s: 'test/#'
+      })
+      await assertUnharmed()
+    })
+
+    it('an event that is no topic', async () => {
+      for (const id of ['__e__#', '__e__', '__e__test/\0/x']) {
+        connection.publish(`${agent.topic}/Counter/__static__/countdown`, {
+          a: [id, 2],
+          i: 1,
+          s: connection.id
+        })
+        await assertUnharmed()
+      }
     })
   })
 })

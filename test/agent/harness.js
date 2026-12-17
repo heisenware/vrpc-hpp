@@ -330,13 +330,9 @@ class Connection {
     return message.json
   }
 
-  /**
-   * Resolves when the agent serves. Like clients do, this waits for a class
-   * info: the agent info may come before the agent has its topics.
-   */
+  /** Resolves when the agent serves */
   async ready (agent, ms) {
     await this.agentInfo(agent, 'online', ms)
-    await this.classInfo(agent, 'Counter')
   }
 
   /** Ends as a client does that says goodbye */

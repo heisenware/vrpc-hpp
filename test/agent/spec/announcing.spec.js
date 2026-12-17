@@ -2,8 +2,10 @@
 
 /* global describe, before, after, it */
 const assert = require('assert').strict
+const net = require('net')
 const os = require('os')
-const { Agent, Broker, Connection } = require('../harness')
+const mqttPacket = require('mqtt-packet')
+const { Agent, Broker, Connection, until, wait } = require('../harness')
 
 // What an agent publishes about itself (protocol, section 7)
 describe('An agent announces', () => {
@@ -60,6 +62,44 @@ describe('An agent announces', () => {
     }
   })
 
+  it('nothing before the broker answered all its subscriptions', async () => {
+    const received = []
+    let answer
+    const slow = net.createServer(socket => {
+      answer = packet => socket.write(mqttPacket.generate(packet))
+      const parser = mqttPacket.parser()
+      parser.on('packet', packet => {
+        received.push(packet)
+        if (packet.cmd === 'connect') {
+          answer({ cmd: 'connack', returnCode: 0, sessionPresent: false })
+        }
+      })
+      socket.on('data', data => parser.parse(data))
+      socket.on('error', () => {})
+    })
+    await new Promise(resolve => slow.listen(0, '127.0.0.1', resolve))
+    const { port } = slow.address()
+    const early = new Agent({ url: `mqtt://127.0.0.1:${port}` })
+    const all = cmd => received.filter(packet => packet.cmd === cmd)
+    try {
+      await until(() => all('subscribe').length, 'the subscriptions')
+      await wait(300)
+      const ids = all('subscribe').map(({ messageId }) => messageId)
+      const suback = messageId =>
+        answer({ cmd: 'suback', messageId, granted: [0] })
+      ids.slice(1).forEach(suback)
+      await wait(300)
+      assert.deepEqual(all('publish'), [])
+      suback(ids[0])
+      await until(() => all('publish').length, 'the announcement')
+      assert.equal(all('publish')[0].topic, `${early.topic}/__agentInfo__`)
+      assert.equal(all('subscribe').length, ids.length)
+    } finally {
+      await early.kill()
+      slow.close()
+    }
+  })
+
   it('every class with its functions and their signatures', async () => {
     await newcomer(async later => {
       const info = await later.classInfo(agent, 'Counter')
@@ -89,6 +129,15 @@ describe('An agent announces', () => {
         await later.classInfo(agent, className)
       }
     })
+  })
+
+  it('a class that has nothing but static functions, and serves it', async () => {
+    const { memberFunctions, staticFunctions, meta } =
+      await connection.classInfo(agent, 'Tools', undefined, false)
+    assert.deepEqual(memberFunctions, [])
+    assert.deepEqual(staticFunctions, ['twice-number'])
+    assert.deepEqual(meta, {})
+    assert.equal(await connection.call(agent, 'Tools/twice', [4]), 8)
   })
 
   it('the same with documentation for those who want it', async () => {

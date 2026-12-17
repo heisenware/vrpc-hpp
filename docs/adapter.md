@@ -74,25 +74,36 @@ VRPC_DEFINE_TYPE(<type>, <member1>, <member2>, ...)
 
 Use this macro to expose custom data types, such as structs.
 
-> **IMPORTANT** Windows is different
->
-> On windows the syntax of the macros is slightly different
-> (as the MSVC++ compiler is broken for variadic macros).
-> All member function and static function macros need to start with an
-> underscore and must end with `_<N>` where `N` is the number of arguments
-> in the macro.
+## What a caller may send
 
-To e.g. bind this member function of class `Foo`:
+### Numbers
+
+JSON has one type for all numbers, C++ has many. A call is answered with an
+error when a number does not fit the parameter it is for: 3000000000 or 1.9 for
+an `int`, -1 for an `unsigned`. This holds within containers and the members of
+custom types, too. A whole number may be written as 2 or as 2.0, and a `double`
+takes every number.
+
+### Overloads
+
+The arguments' JSON types decide which overload is called: `null`, `boolean`,
+`number`, `string`, `array` or `object`. Where they are the same for several
+overloads, the values decide. With
 
 ```cpp
-std::string bar(int, float);
+VRPC_STATIC_FUNCTION(Scale, std::string, weigh, int)
+VRPC_STATIC_FUNCTION(Scale, std::string, weigh, double)
 ```
 
-use:
+1 calls the first, 1.5 the second one. When the values do not tell either, the
+overload that is registered last is called. Callers see such overloads as one
+function, `weigh-number`.
 
-```cpp
-_VRPC_MEMBER_FUNCTION_5(Foo, std::string, bar, int, float)
-```
+### Instance names
+
+A name is refused when it is empty, contains `/`, `+`, `#` or a control
+character, or is the name of a class. Instances your own program creates through
+`LocalFactory` are treated alike.
 
 ## Adding function and parameter documentation
 
@@ -182,4 +193,5 @@ all STL containers and even as arguments of callback functions!
 This feature is brought in by the library [JSON for Modern
 C++](https://github.com/nlohmann/json) which is embedded in VRPC and
 depending on your needs you may want instead to define the low-level `to_json`
-and `from_json` functions. In that case just see there for more details.
+and `from_json` functions. In that case just see there for more details. Note
+that such functions check numbers themselves, see "Numbers" above.

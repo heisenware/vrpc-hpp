@@ -80,6 +80,12 @@ class Device {
   std::string name() const { return "Fr\xe4se"; }
 };
 
+// Has nothing to create
+class Tools {
+ public:
+  static int twice(int v) { return 2 * v; }
+};
+
 class Process {
  public:
   static std::shared_ptr<vrpc::VrpcAgent> agent;
@@ -119,6 +125,8 @@ VRPC_CONST_MEMBER_FUNCTION(Device, int, ping)
 VRPC_MEMBER_FUNCTION(Device, void, fail)
 VRPC_MEMBER_FUNCTION(Device, void, fail_oddly)
 VRPC_CONST_MEMBER_FUNCTION(Device, std::string, name)
+
+VRPC_STATIC_FUNCTION(Tools, int, twice, int)
 
 VRPC_CTOR(Process)
 VRPC_MEMBER_FUNCTION(Process, int, unused)

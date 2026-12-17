@@ -10,6 +10,7 @@
   "dependencies": {
     "mocha": "^11.0.0",
     "mqtt": "^5.0.0",
+    "mqtt-packet": "^9.0.0",
     "vrpc": "^3.21.0"
   }
 }

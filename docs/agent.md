@@ -35,6 +35,11 @@ struct Options {
 
 Simple struct holding configuration options needed for `VrpcAgent` construction.
 
+`broker` needs a scheme: `ssl://` or `mqtts://` for TLS, otherwise `tcp://` or
+`mqtt://`. An agent without a name is named
+`<user>-<path id>@<hostname>-<platform>-cpp`. Name agents explicitly in
+production.
+
 ## Calls that block
 
 An agent works on two threads:

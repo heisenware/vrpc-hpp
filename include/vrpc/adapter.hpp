@@ -45,14 +45,17 @@ SOFTWARE.
 #define VRPC_VERSION_MINOR 2
 #define VRPC_VERSION_PATCH 0
 
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <tuple>
 #include <type_traits>
 #include <typeindex>
@@ -65,6 +68,11 @@ SOFTWARE.
 #endif
 
 #include <vrpc/json.hpp>
+
+// How VRPC_DEFINE_TYPE reads a member: like an argument, see NumberCheck
+#undef VRPC_JSON_FROM
+#define VRPC_JSON_FROM(Member) \
+  ::vrpc::detail::get_checked_to(vrpc_json_j.at(#Member), vrpc_json_t.Member);
 
 #ifdef VRPC_DEBUG
 #define _VRPC_DEBUG \
@@ -102,6 +110,133 @@ inline T& init() {
   return t;
 }
 
+// Throws for a number that does not fit the C++ type it is for. The JSON
+// library would change it without a word: for an int 3000000000 to -1294967296
+// and 1.9 to 1.
+template <typename T, typename = void>
+struct NumberCheck {
+  static void run(const json&) {}
+};
+
+template <typename T>
+inline void check_numbers(const json& j) {
+  NumberCheck<typename std::remove_cv<T>::type>::run(j);
+}
+
+template <typename T>
+bool is_in_range(const json& j, const std::true_type& /* is integral */) {
+  typedef std::numeric_limits<T> limits;
+  const std::uint64_t max = static_cast<std::uint64_t>((limits::max)());
+  if (j.is_number_float()) {
+    const double v = j.get<double>();
+    // Unlike the maximum itself, the power of two above it is a double
+    return v == std::floor(v) && v >= static_cast<double>((limits::min)()) &&
+           v < std::ldexp(1.0, limits::digits);
+  }
+  if (j.is_number_unsigned()) return j.get<std::uint64_t>() <= max;
+  const std::int64_t v = j.get<std::int64_t>();
+  return v < 0 ? std::is_signed<T>::value &&
+                     v >= static_cast<std::int64_t>((limits::min)())
+               : static_cast<std::uint64_t>(v) <= max;
+}
+
+template <typename T>
+bool is_in_range(const json& j, const std::false_type& /* is integral */) {
+  return std::fabs(j.get<double>()) <= (std::numeric_limits<T>::max)();
+}
+
+// Every type that is too small for some of JSON's numbers
+template <typename T>
+struct NumberCheck<
+    T,
+    typename std::enable_if<(std::is_integral<T>::value &&
+                             !std::is_same<T, bool>::value &&
+                             sizeof(T) <= sizeof(std::uint64_t)) ||
+                            std::is_same<T, float>::value>::type> {
+  static void run(const json& j) {
+    typedef std::is_integral<T> is_integral;
+    if (!j.is_number() || is_in_range<T>(j, typename is_integral::type())) {
+      return;
+    }
+    std::ostringstream ss;
+    // The plus prints a char as number
+    ss << j << " does not fit, allowed are "
+       << (is_integral::value ? "whole numbers" : "numbers") << " from "
+       << +std::numeric_limits<T>::lowest() << " to "
+       << +(std::numeric_limits<T>::max)();
+    throw std::out_of_range(ss.str());
+  }
+};
+
+template <typename T>
+struct NumberCheck<T, typename std::enable_if<std::is_enum<T>::value>::type>
+    : NumberCheck<typename std::underlying_type<T>::type> {};
+
+template <typename T, std::size_t N>
+struct NumberCheck<T[N], void> {
+  static void run(const json& j) {
+    if (!j.is_array()) return;
+    for (const auto& element : j) check_numbers<T>(element);
+  }
+};
+
+template <typename... Ts>
+struct NumberCheck<std::tuple<Ts...>, void> {
+  static void run(const json& j) {
+    if (!j.is_array() || j.size() != sizeof...(Ts)) return;
+    std::size_t i = 0;
+    const int dummy[] = {0, (check_numbers<Ts>(j[i++]), 0)...};
+    static_cast<void>(dummy);
+    static_cast<void>(i);
+  }
+};
+
+template <typename T1, typename T2>
+struct NumberCheck<std::pair<T1, T2>, void> : NumberCheck<std::tuple<T1, T2>> {
+};
+
+// What a container's JSON consists of: a map's object of its values only
+template <typename T, typename = void>
+struct element_of_object {
+  typedef typename T::value_type type;
+};
+
+template <typename T>
+struct element_of_object<T, void_t<typename T::mapped_type>> {
+  typedef typename T::mapped_type type;
+};
+
+template <typename T>
+struct NumberCheck<T, void_t<typename T::value_type>> {
+  static void run(const json& j) {
+    if (j.is_array()) {
+      for (const auto& e : j) check_numbers<typename T::value_type>(e);
+    } else if (j.is_object()) {
+      for (const auto& e : j) {
+        check_numbers<typename element_of_object<T>::type>(e);
+      }
+    }
+  }
+};
+
+// Is JSON itself
+template <>
+struct NumberCheck<json, void> {
+  static void run(const json&) {}
+};
+
+template <typename T>
+inline T get_checked(const json& j) {
+  check_numbers<T>(j);
+  return j.get<T>();
+}
+
+template <typename T>
+inline void get_checked_to(const json& j, T& value) {
+  check_numbers<T>(j);
+  j.get_to(value);
+}
+
 inline void pack_r(json&) {}
 
 template <class Tfirst, class... Trest>
@@ -122,7 +257,7 @@ inline void pack_r(json& arr, const Tfirst& first, const Trest&... rest) {
  */
 template <class... Ts>
 inline json pack(const Ts&... args) {
-  json arr;
+  json arr = json::array();
   detail::pack_r(arr, args...);
   return arr;
 }
@@ -286,13 +421,15 @@ struct unpack_impl<I, A, Args...> {
             typename std::enable_if<std::is_reference<T>::value &&
                                         !is_std_function<T>::value,
                                     int>::type = 0>
-  static auto unpack(json& j) -> decltype(std::tuple_cat(
-      std::make_tuple(std::declval<no_ref_no_const<T>>()),
-      unpack_impl<I + 1, Args...>::unpack(j))) {
+  static auto unpack(json& j)
+      -> decltype(std::tuple_cat(
+          std::make_tuple(std::declval<no_ref_no_const<T>>()),
+          unpack_impl<I + 1, Args...>::unpack(j))) {
     typedef typename std::remove_const<
         typename std::remove_reference<T>::type>::type T_no_ref_no_const;
-    return std::tuple_cat(std::make_tuple(j["a"][I].get<T_no_ref_no_const>()),
-                          unpack_impl<I + 1, Args...>::unpack(j));
+    return std::tuple_cat(
+        std::make_tuple(get_checked<T_no_ref_no_const>(j["a"][I])),
+        unpack_impl<I + 1, Args...>::unpack(j));
   }
 
   template <typename T = A,
@@ -302,7 +439,7 @@ struct unpack_impl<I, A, Args...> {
   static auto unpack(json& j)
       -> decltype(std::tuple_cat(std::make_tuple(std::declval<T>()),
                                  unpack_impl<I + 1, Args...>::unpack(j))) {
-    return std::tuple_cat(std::make_tuple(j["a"][I].get<T>()),
+    return std::tuple_cat(std::make_tuple(get_checked<T>(j["a"][I])),
                           unpack_impl<I + 1, Args...>::unpack(j));
   }
 
@@ -323,7 +460,7 @@ struct unpack_impl<I, A> {
                                         !is_std_function<T>::value,
                                     int>::type = 0>
   static std::tuple<no_ref_no_const<T>> unpack(json& j) {
-    return std::make_tuple(j["a"][I].get<no_ref_no_const<T>>());
+    return std::make_tuple(get_checked<no_ref_no_const<T>>(j["a"][I]));
   }
 
   template <typename T = A,
@@ -331,7 +468,7 @@ struct unpack_impl<I, A> {
                                         !is_std_function<T>::value,
                                     int>::type = 0>
   static std::tuple<T> unpack(json& j) {
-    return std::make_tuple(j["a"][I].get<T>());
+    return std::make_tuple(get_checked<T>(j["a"][I]));
   }
 
   template <typename T = A,
@@ -346,6 +483,64 @@ template <int I>
 struct unpack_impl<I> {
   static std::tuple<> unpack(json&) { return {}; }
 };
+
+// How well an argument fits a parameter's type: not at all (0), once it is
+// converted (1), or as it is (2)
+template <typename T,
+          typename std::enable_if<is_std_function<T>::value, int>::type = 0>
+int get_fit(const json& args, std::size_t index) {
+  return args.at(index).is_string() ? 2 : 0;
+}
+
+template <typename T,
+          typename std::enable_if<!is_std_function<T>::value, int>::type = 0>
+int get_fit(const json& args, std::size_t index) {
+  const json& arg = args.at(index);
+  const json converted(get_checked<no_ref_no_const<T>>(arg));
+  // Compared as text, because 1 equals 1.0 otherwise
+  return converted.dump() == arg.dump() ? 2 : 1;
+}
+
+// Whether a text may be in a topic one publishes to. A broker closes the
+// connection of whoever sends it another one, and takes an agent offline.
+inline bool is_topic(const std::string& text) {
+  std::uint32_t code = 0;
+  int missing = 0;  // bytes of this character
+  for (const unsigned char c : text) {
+    if (missing > 0) {
+      if ((c & 0xc0) != 0x80) return false;
+      code = code << 6 | (c & 0x3f);
+      --missing;
+    } else if (c < 0x80) {
+      code = c;
+    } else if ((c & 0xe0) == 0xc0) {
+      code = c & 0x1f;
+      missing = 1;
+    } else if ((c & 0xf0) == 0xe0) {
+      code = c & 0x0f;
+      missing = 2;
+    } else if ((c & 0xf8) == 0xf0) {
+      code = c & 0x07;
+      missing = 3;
+    } else {
+      return false;
+    }
+    if (missing > 0) continue;
+    const bool is_wildcard = code == '+' || code == '#';
+    const bool is_control = code < 0x20 || (code >= 0x7f && code < 0xa0);
+    // what Unicode reserves for a program's own use
+    const bool is_internal =
+        (code >= 0xfdd0 && code <= 0xfdef) || (code & 0xfffe) == 0xfffe;
+    if (is_wildcard || is_control || is_internal) return false;
+  }
+  // Half of what MQTT allows leaves room for the levels around it
+  return missing == 0 && !text.empty() && text.size() <= 0x7fff;
+}
+
+// For messages, with what is not printable escaped
+inline std::string quote(const std::string& text) {
+  return json(text).dump(-1, ' ', false, json::error_handler_t::replace);
+}
 }  // namespace detail
 
 /**
@@ -584,16 +779,46 @@ class Function {
 
   void call_function(json& json) { this->do_call_function(json); }
 
+  // How well these arguments fit, 0 when the function can not take them
+  int get_fit(const json& args) const { return this->do_get_fit(args); }
+
   std::shared_ptr<Function> clone() { return this->do_clone(); }
 
  protected:
   virtual void do_bind_instance(const Value& instance) = 0;
   virtual void do_call_function(json& json) = 0;
+  virtual int do_get_fit(const json& args) const = 0;
   virtual std::shared_ptr<Function> do_clone() = 0;
 };
 
+// A function with these parameters
+template <typename... Args>
+class FunctionOf : public Function {
+ protected:
+  virtual int do_get_fit(const json& args) const {
+    try {
+      return sum_fits(args, detail::build_indices<sizeof...(Args)>{});
+    } catch (...) {
+      return 0;  // what can not be converted does not fit
+    }
+  }
+
+ private:
+  // One more than the parameters' fits, as a function may have none
+  template <std::size_t... Is>
+  static int sum_fits(const json& args, const detail::indices<Is...>&) {
+    const int fits[] = {1, detail::get_fit<Args>(args, Is)...};
+    int sum = 0;
+    for (const int fit : fits) {
+      if (fit == 0) return 0;
+      sum += fit;
+    }
+    return sum;
+  }
+};
+
 template <typename Klass, typename Lambda, typename Ret, typename... Args>
-class MemberFunction : public Function {
+class MemberFunction : public FunctionOf<Args...> {
   Lambda _lambda;
   std::shared_ptr<Klass> _ptr;
 
@@ -621,7 +846,8 @@ class MemberFunction : public Function {
 };
 
 template <typename Klass, typename Lambda, typename... Args>
-class MemberFunction<Klass, Lambda, void, Args...> : public Function {
+class MemberFunction<Klass, Lambda, void, Args...>
+    : public FunctionOf<Args...> {
   Lambda _lambda;
   std::shared_ptr<Klass> _ptr;
 
@@ -650,7 +876,7 @@ class MemberFunction<Klass, Lambda, void, Args...> : public Function {
 };
 
 template <typename Lambda, typename Ret, typename... Args>
-class StaticFunction : public Function {
+class StaticFunction : public FunctionOf<Args...> {
   Lambda _lambda;
 
  public:
@@ -677,7 +903,7 @@ class StaticFunction : public Function {
 };
 
 template <typename Lambda, typename... Args>
-class StaticFunction<Lambda, void, Args...> : public Function {
+class StaticFunction<Lambda, void, Args...> : public FunctionOf<Args...> {
   Lambda _lambda;
 
  public:
@@ -705,7 +931,7 @@ class StaticFunction<Lambda, void, Args...> : public Function {
 };
 
 template <typename Lambda, typename... Args>
-class ConstructorFunction : public Function {
+class ConstructorFunction : public FunctionOf<Args...> {
   Lambda _lambda;
 
  public:
@@ -783,15 +1009,20 @@ class LocalFactory {
   friend class MqttClient;
 
   typedef std::unordered_map<std::string, Value> StringAnyMap;
-  typedef std::unordered_map<std::string, std::shared_ptr<Function>>
-      StringFunctionMap;
+  // Several when JSON can not tell their parameters apart, e.g. int and double.
+  // The most recent one is the last.
+  typedef std::vector<std::shared_ptr<Function>> Overloads;
+  typedef std::unordered_map<std::string, Overloads> StringFunctionMap;
   typedef std::unordered_map<std::string, StringFunctionMap> FunctionRegistry;
   typedef std::unordered_map<std::string, std::string> SharedInstances;
   typedef std::unordered_map<std::string, json> MetaData;
+  typedef std::unordered_map<std::string, std::set<std::string>> FunctionNames;
 
+  std::set<std::string> _classes;
   // Maps: class_name => function_name => functionCallback
   FunctionRegistry _class_function_registry;
-  // Maps: instanceId => function_name => functionCallback
+  // Maps: instanceId or, for static functions, class_name => function_name =>
+  // functionCallback
   FunctionRegistry _function_registry;
   // Maps: instanceId => instanceObj
   StringAnyMap _instances;
@@ -801,7 +1032,10 @@ class LocalFactory {
   MetaData _meta_data;
   // Maps: class_name => names of functions that have side effects although
   // const (VRPC_SIDE_EFFECTS)
-  std::unordered_map<std::string, std::set<std::string>> _side_effects;
+  FunctionNames _side_effects;
+  // Maps: class_name => names, with signature, of functions that are not const
+  // in at least one overload
+  FunctionNames _not_const;
   // An agent creates, calls and deletes instances on one thread and announces
   // them on another. Guards everything that changes after the bindings are
   // registered. Never held while a bound constructor, function or destructor
@@ -829,9 +1063,9 @@ class LocalFactory {
     auto funcT =
         std::make_shared<MemberFunction<Klass, decltype(func), Ret, Args...>>(
             func);
-    detail::init<LocalFactory>()
-        ._class_function_registry[class_name][function_name] =
-        std::static_pointer_cast<Function>(funcT);
+    LocalFactory& rf = detail::init<LocalFactory>();
+    rf._classes.insert(class_name);
+    rf._class_function_registry[class_name][function_name].push_back(funcT);
     _VRPC_DEBUG << "Registered: " << class_name << "::" << function_name
                 << std::endl;
   }
@@ -842,10 +1076,7 @@ class LocalFactory {
     auto func = []() { return vrpc::variadic_bind<Func, Args...>(f); };
     auto funcT =
         std::make_shared<StaticFunction<decltype(func), Ret, Args...>>(func);
-    detail::init<LocalFactory>()._function_registry[class_name][function_name] =
-        std::static_pointer_cast<Function>(funcT);
-    _VRPC_DEBUG << "Registered: " << class_name << "::" << function_name
-                << std::endl;
+    LocalFactory::register_class_function(class_name, function_name, funcT);
   }
 
   static void register_meta_data(const std::string& class_name,
@@ -898,24 +1129,22 @@ class LocalFactory {
   }
 
   static std::vector<std::string> get_classes() {
-    std::vector<std::string> classes;
-    for (const auto& kv :
-         detail::init<LocalFactory>()._class_function_registry) {
-      classes.push_back(kv.first);
-    }
-    return classes;
+    const LocalFactory& rf = detail::init<LocalFactory>();
+    return {rf._classes.begin(), rf._classes.end()};
   }
 
   static json get_meta_data(const std::string& class_name) {
     LocalFactory& rf = detail::init<LocalFactory>();
     std::lock_guard<std::mutex> lock(rf._mutex);
-    json meta = rf._meta_data[class_name];
-    const auto it = rf._side_effects.find(class_name);
-    if (it != rf._side_effects.end() && meta.is_object()) {
-      for (auto& entry : meta.items()) {
-        // a listed name before its first '-' is the function
-        const std::string name = entry.key().substr(0, entry.key().find('-'));
-        if (it->second.count(name)) entry.value().erase("nosideeffects");
+    const auto it = rf._meta_data.find(class_name);
+    if (it == rf._meta_data.end()) return json::object();
+    json meta = it->second;
+    for (auto& entry : meta.items()) {
+      // a listed name before its first '-' is the function
+      const std::string name = entry.key().substr(0, entry.key().find('-'));
+      if (contains(rf._side_effects, class_name, name) ||
+          contains(rf._not_const, class_name, entry.key())) {
+        entry.value().erase("nosideeffects");
       }
     }
     return meta;
@@ -924,11 +1153,17 @@ class LocalFactory {
   // Declares a function free of side effects (protocol, section 16.3):
   // calling it changes nothing another caller, a device or storage could
   // observe. A const member function is declared so by the language's own
-  // promise.
+  // promise. The declaration holds unless an overload of the same signature is
+  // not const, as a caller does not know which one answers.
   static void declare_nosideeffects(const std::string& class_name,
                                     const std::string& function_name) {
     LocalFactory& rf = detail::init<LocalFactory>();
     rf._meta_data[class_name][function_name]["nosideeffects"] = true;
+  }
+
+  static void declare_not_const(const std::string& class_name,
+                                const std::string& function_name) {
+    detail::init<LocalFactory>()._not_const[class_name].insert(function_name);
   }
 
   // Takes the declaration back from every overload of a const member
@@ -953,7 +1188,7 @@ class LocalFactory {
     function += vrpc::get_signature(json["a"]);
     _VRPC_DEBUG << "Calling function: " << function
                 << " with payload: " << json["a"] << std::endl;
-    std::shared_ptr<Function> target;
+    Overloads overloads;
     {
       LocalFactory& rf = detail::init<LocalFactory>();
       std::lock_guard<std::mutex> lock(rf._mutex);
@@ -967,9 +1202,9 @@ class LocalFactory {
         json["e"] = "Could not find function: " + function;
         return;
       }
-      target = it_f->second;
+      overloads = it_f->second;
     }
-    target->call_function(json);
+    LocalFactory::choose(overloads, json["a"])->call_function(json);
   }
 
   // Deletes every instance, shared and isolated ones. Their destructors run on
@@ -1003,6 +1238,53 @@ class LocalFactory {
 
   virtual ~LocalFactory() = default;
 
+  static void register_class_function(
+      const std::string& class_name,
+      const std::string& function_name,
+      const std::shared_ptr<Function>& function) {
+    LocalFactory& rf = detail::init<LocalFactory>();
+    rf._classes.insert(class_name);
+    rf._function_registry[class_name][function_name].push_back(function);
+    _VRPC_DEBUG << "Registered: " << class_name << "::" << function_name
+                << std::endl;
+  }
+
+  static bool contains(const FunctionNames& names,
+                       const std::string& class_name,
+                       const std::string& function_name) {
+    const auto it = names.find(class_name);
+    return it != names.end() && it->second.count(function_name) > 0;
+  }
+
+  // The overload that fits best, the most recent one among equals. It is also
+  // the one to call when none fits: its error tells why.
+  static std::shared_ptr<Function> choose(const Overloads& overloads,
+                                          const json& args) {
+    auto chosen = overloads.back();
+    if (overloads.size() == 1) return chosen;
+    int best = 0;
+    for (const auto& overload : overloads) {
+      const int fit = overload->get_fit(args);
+      if (fit > 0 && fit >= best) {
+        best = fit;
+        chosen = overload;
+      }
+    }
+    return chosen;
+  }
+
+  // An instance's name is a level of the topics it is called on, and shares
+  // the registry with the names of classes (protocol, TOP-4)
+  static void check_instance_name(const std::string& name) {
+    const bool is_class = detail::init<LocalFactory>()._classes.count(name) > 0;
+    if (is_class || name == "__static__" || !detail::is_topic(name) ||
+        name.find('/') != std::string::npos) {
+      throw std::invalid_argument(
+          "Invalid instance name: " + detail::quote(name) +
+          (is_class ? " is the name of a class" : ""));
+    }
+  }
+
   template <typename Klass>
   static std::string create_instance_id(
       const std::shared_ptr<Klass>& ptr) noexcept {
@@ -1016,6 +1298,7 @@ class LocalFactory {
                                      const std::string& instance_id,
                                      const bool is_shared,
                                      Args... args) {
+    LocalFactory::check_instance_name(instance_id);
     LocalFactory& rf = detail::init<LocalFactory>();
     {
       std::lock_guard<std::mutex> lock(rf._mutex);
@@ -1029,10 +1312,13 @@ class LocalFactory {
       return instance_id;
     }
     // Bind member functions
-    for (auto& i : rf._class_function_registry[class_name]) {
-      auto functionCallback = i.second->clone();
-      functionCallback->bind_instance(ptr);
-      rf._function_registry[instance_id][i.first] = functionCallback;
+    auto& functions = rf._function_registry[instance_id];
+    for (const auto& i : rf._class_function_registry[class_name]) {
+      for (const auto& overload : i.second) {
+        const auto function = overload->clone();
+        function->bind_instance(ptr);
+        functions[i.first].push_back(function);
+      }
     }
     if (is_shared) rf._shared_instances.insert({instance_id, class_name});
     return instance_id;
@@ -1064,10 +1350,7 @@ class LocalFactory {
         ConstructorFunction<decltype(func), const std::string&, Args...>>(func);
     const std::string func_name("__createIsolated__" +
                                 vrpc::get_signature<std::string, Args...>());
-    detail::init<LocalFactory>()._function_registry[class_name][func_name] =
-        std::static_pointer_cast<Function>(funcT);
-    _VRPC_DEBUG << "Registered: " << class_name << "::" << func_name
-                << std::endl;
+    LocalFactory::register_class_function(class_name, func_name, funcT);
   }
 
   template <typename Klass, typename... Args>
@@ -1080,25 +1363,22 @@ class LocalFactory {
         ConstructorFunction<decltype(func), const std::string&, Args...>>(func);
     const std::string func_name("__createShared__" +
                                 vrpc::get_signature<std::string, Args...>());
-    detail::init<LocalFactory>()._function_registry[class_name][func_name] =
-        std::static_pointer_cast<Function>(funcT);
-    _VRPC_DEBUG << "Registered: " << class_name << "::" << func_name
-                << std::endl;
+    LocalFactory::register_class_function(class_name, func_name, funcT);
   }
 
   template <typename Klass>
   static void inject_delete_function(const std::string& class_name) {
+    const std::string func_name("__delete__" +
+                                vrpc::get_signature<std::string>());
+    // It is the same for every constructor
+    LocalFactory& rf = detail::init<LocalFactory>();
+    if (rf._function_registry[class_name].count(func_name)) return;
     auto func = [](const std::string& instance_id) {
       return LocalFactory::delete_instance(instance_id);
     };
     auto funcT = std::make_shared<
         ConstructorFunction<decltype(func), const std::string&>>(func);
-    const std::string func_name("__delete__" +
-                                vrpc::get_signature<std::string>());
-    detail::init<LocalFactory>()._function_registry[class_name][func_name] =
-        std::static_pointer_cast<Function>(funcT);
-    _VRPC_DEBUG << "Registered: " << class_name << "::" << func_name
-                << std::endl;
+    LocalFactory::register_class_function(class_name, func_name, funcT);
   }
 };
 
@@ -1125,7 +1405,7 @@ struct CtorXRegistrar {
     LocalFactory::register_constructor<Klass, Args...>(class_name);
     const std::string ctor_name("__createShared__" +
                                 vrpc::get_signature<std::string, Args...>());
-    json jp;
+    json jp = json::array();
     for (const auto& param : params) {
       jp.push_back(param.j);
     }
@@ -1156,6 +1436,8 @@ struct MemberFunctionRegistrar {
         class_name, full_function_name);
     if (is_const_member_function<Func>::value) {
       LocalFactory::declare_nosideeffects(class_name, full_function_name);
+    } else {
+      LocalFactory::declare_not_const(class_name, full_function_name);
     }
   }
 };
@@ -1171,7 +1453,7 @@ struct MemberFunctionXRegistrar {
                                          vrpc::get_signature<Args...>());
     LocalFactory::register_member_function<Klass, Func, f, Ret, Args...>(
         class_name, full_function_name);
-    json jp;
+    json jp = json::array();
     for (const auto& param : params) {
       jp.push_back(param.j);
     }
@@ -1179,6 +1461,8 @@ struct MemberFunctionXRegistrar {
                                      function_description, jp, ret.j);
     if (is_const_member_function<Func>::value) {
       LocalFactory::declare_nosideeffects(class_name, full_function_name);
+    } else {
+      LocalFactory::declare_not_const(class_name, full_function_name);
     }
   }
 };
@@ -1228,7 +1512,7 @@ struct StaticFunctionXRegistrar {
                                          vrpc::get_signature<Args...>());
     LocalFactory::register_static_function<Func, f, Ret, Args...>(
         class_name, full_function_name);
-    json jp;
+    json jp = json::array();
     for (const auto& param : params) {
       jp.push_back(param.j);
     }
@@ -1276,7 +1560,7 @@ struct RegisterStaticFunctionX {
 // A const member function that has side effects nonetheless - it acts on a
 // device behind a pointer member, say: no overload of it is declared free
 // of side effects (protocol, section 16.3)
-#define VRPC_SIDE_EFFECTS(Klass, Function)         \
+#define VRPC_SIDE_EFFECTS(Klass, Function)        \
   static const vrpc::detail::SideEffectsRegistrar \
       _vrpc_side_effects_##Klass##_##Function(#Klass, #Function);
 #define VRPC_STATIC_FUNCTION_X(...) \

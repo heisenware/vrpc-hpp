@@ -6,8 +6,10 @@
 #include <vrpc/adapter.hpp>
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <thread>
 
@@ -27,6 +29,24 @@ enum class Mode { off, on };
 typedef std::map<std::string, int> Counts;
 typedef std::vector<Reading> Readings;
 
+// Every way to hold a number that is smaller than JSON's
+struct Packet {
+  std::uint8_t id;
+  signed char offset;
+  float scale;
+  int range[2];
+  std::array<short, 2> pair;
+  std::pair<int, std::string> entry;
+  std::tuple<int, bool, unsigned> triple;
+  std::set<int> set;
+  Counts counts;
+  std::map<int, int> table;
+  std::vector<std::vector<int>> matrix;
+  Mode mode;
+  Reading reading;
+  json any;
+};
+
 class Echo {
  public:
   static bool boolean(bool v) { return v; }
@@ -42,6 +62,8 @@ class Echo {
   static Reading reading(const Reading& v) { return v; }
   static Readings readings(const Readings& v) { return v; }
   static Mode mode(Mode v) { return v; }
+  static Packet packet(const Packet& v) { return v; }
+  static std::uint8_t byte(std::uint8_t v) { return v; }
   static std::string joined(int a, const std::string& b, bool c, double d) {
     std::ostringstream ss;
     ss << a << b << c << d;
@@ -60,6 +82,25 @@ class Overloaded {
   std::string f(int, int) { return "two numbers"; }
   static std::string number(double) { return "double"; }
   static std::string number(int) { return "int"; }
+  static std::string whole(int) { return "int"; }
+  static std::string whole(unsigned) { return "unsigned"; }
+  static std::string list(const std::vector<int>&) { return "numbers"; }
+  static std::string list(const std::vector<std::string>&) { return "texts"; }
+};
+
+// JSON knows a single type for all its numbers
+class Scale {
+ public:
+  explicit Scale(double) : _made("double") {}
+  explicit Scale(int) : _made("int") {}
+  const std::string& made() const { return _made; }
+  std::string weigh(int) const { return "int"; }
+  std::string weigh(double) { return "double"; }
+  std::string both(int, int) const { return "int, int"; }
+  std::string both(double, double) const { return "double, double"; }
+
+ private:
+  std::string _made;
 };
 
 class Account {
@@ -141,6 +182,21 @@ class Documented {
 
 namespace vrpc {
 VRPC_DEFINE_TYPE(Reading, unit, value, raw)
+VRPC_DEFINE_TYPE(Packet,
+                 id,
+                 offset,
+                 scale,
+                 range,
+                 pair,
+                 entry,
+                 triple,
+                 set,
+                 counts,
+                 table,
+                 matrix,
+                 mode,
+                 reading,
+                 any)
 
 VRPC_STATIC_FUNCTION(Echo, bool, boolean, bool)
 VRPC_STATIC_FUNCTION(Echo, int, integer, int)
@@ -155,6 +211,8 @@ VRPC_STATIC_FUNCTION(Echo, Counts, map, const Counts&)
 VRPC_STATIC_FUNCTION(Echo, Reading, reading, const Reading&)
 VRPC_STATIC_FUNCTION(Echo, Readings, readings, const Readings&)
 VRPC_STATIC_FUNCTION(Echo, Mode, mode, Mode)
+VRPC_STATIC_FUNCTION(Echo, Packet, packet, const Packet&)
+VRPC_STATIC_FUNCTION(Echo, std::uint8_t, byte, std::uint8_t)
 VRPC_STATIC_FUNCTION(Echo,
                      std::string,
                      joined,
@@ -173,6 +231,21 @@ VRPC_MEMBER_FUNCTION(Overloaded, std::string, f, const Reading&)
 VRPC_MEMBER_FUNCTION(Overloaded, std::string, f, int, int)
 VRPC_STATIC_FUNCTION(Overloaded, std::string, number, double)
 VRPC_STATIC_FUNCTION(Overloaded, std::string, number, int)
+VRPC_STATIC_FUNCTION(Overloaded, std::string, whole, int)
+VRPC_STATIC_FUNCTION(Overloaded, std::string, whole, unsigned)
+VRPC_STATIC_FUNCTION(Overloaded, std::string, list, const std::vector<int>&)
+VRPC_STATIC_FUNCTION(Overloaded,
+                     std::string,
+                     list,
+                     const std::vector<std::string>&)
+
+VRPC_CTOR(Scale, int)
+VRPC_CTOR(Scale, double)
+VRPC_CONST_MEMBER_FUNCTION(Scale, const std::string&, made)
+VRPC_CONST_MEMBER_FUNCTION(Scale, std::string, weigh, int)
+VRPC_MEMBER_FUNCTION(Scale, std::string, weigh, double)
+VRPC_CONST_MEMBER_FUNCTION(Scale, std::string, both, int, int)
+VRPC_CONST_MEMBER_FUNCTION(Scale, std::string, both, double, double)
 
 VRPC_CTOR(Account)
 VRPC_CTOR(Account, int)
@@ -333,6 +406,65 @@ TEST_CASE("a number that does not fit is refused instead of changed") {
   SUBCASE("a negative one for an unsigned") {
     CHECK(is_error(call("Echo", "natural", args(-1))));
   }
+  SUBCASE("too large for 64 bits") {
+    CHECK(is_error(call("Echo", "large", args(9223372036854775808u))));
+    CHECK(is_error(call("Echo", "large", args(9223372036854775808.0))));
+  }
+  SUBCASE("too large for a float") {
+    CHECK(is_error(call("Echo", "single", args(1e300))));
+  }
+  SUBCASE("within a list or a defined type") {
+    CHECK(is_error(call("Echo", "list", args(json::array({1, 1.9})))));
+    const json reading{{"unit", ""}, {"value", 1}, {"raw", {3000000000}}};
+    CHECK(is_error(call("Echo", "reading", args(reading))));
+  }
+  SUBCASE("and the error tells why") {
+    CHECK(call("Echo", "integer", args(1.9)) ==
+          error("1.9 does not fit, allowed are whole numbers from -2147483648 "
+                "to 2147483647"));
+  }
+}
+
+TEST_CASE("a number that does not fit is found wherever it is") {
+  const json packet = json::parse(R"({
+    "id": 255, "offset": -128, "scale": 0.5, "range": [1, 2],
+    "pair": [1, 2], "entry": [1, "a"], "triple": [1, true, 2],
+    "set": [1, 2], "counts": {"a": 1}, "table": [[1, 2], [3, 4]],
+    "matrix": [[1], [2, 3]], "mode": 1,
+    "reading": {"unit": "bar", "value": 1e300, "raw": [1]},
+    "any": [1.5, 1e300, {"a": 18446744073709551615}]
+  })");
+  REQUIRE(call("Echo", "packet", args(packet)) == result(packet));
+
+  for (const std::string path :
+       {"/id", "/offset", "/scale", "/range/1", "/pair/0", "/entry/0",
+        "/triple/2", "/set/0", "/counts/a", "/table/0/0", "/table/1/1",
+        "/matrix/1/1", "/mode", "/reading/raw/0"}) {
+    CAPTURE(path);
+    json wrong = packet;
+    wrong[json::json_pointer(path)] = 1e300;
+    const json answer = call("Echo", "packet", args(wrong));
+    REQUIRE(is_error(answer));
+    CHECK(answer["e"].get<std::string>().find("1e+300 does not fit") == 0);
+  }
+}
+
+TEST_CASE("a small number is named as a number") {
+  CHECK(call("Echo", "byte", args(255)) == result(255));
+  CHECK(call("Echo", "byte", args(256)) ==
+        error("256 does not fit, allowed are whole numbers from 0 to 255"));
+}
+
+TEST_CASE("a number that does fit is taken, however it is written") {
+  const int min = std::numeric_limits<int>::min();
+  const int max = std::numeric_limits<int>::max();
+  CHECK(call("Echo", "integer", args(min)) == result(min));
+  CHECK(call("Echo", "integer", args(max)) == result(max));
+  // some languages write whole numbers this way
+  CHECK(call("Echo", "integer", args(2.0)) == result(2));
+  CHECK(call("Echo", "natural", args(0)) == result(0));
+  CHECK(call("Echo", "single", args(0.1)) == result(0.1f));
+  CHECK(call("Echo", "real", args(1e300)) == result(1e300));
 }
 
 // ####################### Choosing the function #######################
@@ -353,6 +485,39 @@ TEST_CASE("the arguments choose the overload") {
 TEST_CASE("overloads for int and double do not replace each other") {
   CHECK(call("Overloaded", "number", args(1.5)) == result("double"));
   CHECK(call("Overloaded", "number", args(1)) == result("int"));
+  CHECK(call("Overloaded", "number", args(3000000000)) == result("double"));
+  CHECK(is_error(call("Overloaded", "number", args("1"))));
+
+  SUBCASE("constructors and member functions neither") {
+    Fixture fixture;
+    for (const std::string create :
+         {"__createShared__", "__createIsolated__"}) {
+      CAPTURE(create);
+      CHECK(call("Scale", create, args("i", 1)) == result("i"));
+      CHECK(call("Scale", create, args("d", 1.5)) == result("d"));
+      CHECK(call("i", "made") == result("int"));
+      CHECK(call("d", "made") == result("double"));
+      CHECK(call("d", "weigh", args(1)) == result("int"));
+      CHECK(call("d", "weigh", args(1.5)) == result("double"));
+      CHECK(call("d", "both", args(1, 1)) == result("int, int"));
+      CHECK(call("d", "both", args(1, 1.5)) == result("double, double"));
+      LocalFactory::delete_instances();
+    }
+  }
+}
+
+TEST_CASE("among overloads that fit alike the last one is called") {
+  CHECK(call("Overloaded", "whole", args(1)) == result("unsigned"));
+  CHECK(call("Overloaded", "whole", args(-1)) == result("int"));
+}
+
+TEST_CASE("what a list holds decides between overloads, too") {
+  CHECK(call("Overloaded", "list", args(json::array({1, 2}))) ==
+        result("numbers"));
+  CHECK(call("Overloaded", "list", args(json::array({"a"}))) ==
+        result("texts"));
+  // neither: an error as for any other wrong argument
+  CHECK(is_error(call("Overloaded", "list", args(json::array({true, "a"})))));
 }
 
 TEST_CASE("what does not exist is an error") {
@@ -551,10 +716,37 @@ TEST_CASE("delete_instances() deletes shared and isolated ones") {
 
 TEST_CASE("an instance named like a class leaves the class alone") {
   Fixture fixture;
-  call("Account", "__createShared__", args("Echo"));
+  // its name would stand for both
+  CHECK(call("Account", "__createShared__", args("Echo")) ==
+        error(R"(Invalid instance name: "Echo" is the name of a class)"));
+  CHECK(call("Account", "__createIsolated__", args("Account")) ==
+        error(R"(Invalid instance name: "Account" is the name of a class)"));
+  CHECK(Account::alive == 0);
   CHECK(call("Echo", "integer", args(1)) == result(1));
   call("Account", "__delete__", args("Echo"));
   CHECK(call("Echo", "integer", args(1)) == result(1));
+}
+
+TEST_CASE("an instance name has to be a level of an MQTT topic") {
+  Fixture fixture;
+  for (const std::string& name :
+       {std::string(), std::string("a/b"), std::string("#"), std::string("a#"),
+        std::string("+"), std::string("a+"), std::string("__static__"),
+        std::string("a\n"), std::string("a\0b", 3), std::string("\x7f"),
+        std::string("\xc2\x85"), std::string("\xef\xbf\xbe"),
+        std::string("\xef\xb7\x90"), std::string("\xf0\x9f\xbf\xbf")}) {
+    CAPTURE(name);
+    CHECK(call("Account", "__createShared__", args(name)) ==
+          error("Invalid instance name: " + json(name).dump()));
+    CHECK(is_error(call("Account", "__createIsolated__", args(name))));
+  }
+  CHECK(Account::alive == 0);
+  for (const std::string name :
+       {"a b", "a*", "a.b", "a:b", "*", "Z\xc3\xa4hler", "\xf0\x9f\x99\x82",
+        "\xe6\x97\xa5\xe6\x9c\xac", "__a__", "$"}) {
+    CAPTURE(name);
+    CHECK(call("Account", "__createShared__", args(name)) == result(name));
+  }
 }
 
 // A deadlock would end in the test's time limit
@@ -618,11 +810,21 @@ TEST_CASE("documentation is published") {
   CHECK(create["params"][0]["default"] == 389);
 
   CHECK(meta["refresh"]["ret"]["type"] == "void");
-  // what is not documented has no meta data
-  CHECK(LocalFactory::get_meta_data("Caller").empty());
+}
+
+TEST_CASE("what is not documented has no meta data: an empty object") {
+  CHECK(LocalFactory::get_meta_data("Caller") == json::object());
+  CHECK(LocalFactory::get_meta_data("Nope") == json::object());
 }
 
 TEST_CASE("a documented function without parameters has an empty list") {
   const json meta = LocalFactory::get_meta_data("Documented");
   CHECK(meta["refresh"]["params"] == json::array());
+}
+
+TEST_CASE("only what changes nothing in any overload is declared so") {
+  const json meta = LocalFactory::get_meta_data("Scale");
+  CHECK(meta["both-number:number"]["nosideeffects"] == true);
+  // one of the two is not const, and the name stands for both
+  CHECK_FALSE(meta["weigh-number"].contains("nosideeffects"));
 }
