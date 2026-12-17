@@ -1,6 +1,6 @@
 'use strict'
 
-/* global describe, before, after, it */
+/* global describe, context, before, after, it */
 const assert = require('assert').strict
 const { Agent, Broker, Connection, until } = require('../harness')
 
@@ -44,6 +44,57 @@ describe('A callback', () => {
       () => calls(connection, connection.id, '__f__later').length,
       'the callback'
     )
+  })
+
+  it('carries its arguments, its id and nothing of the request', async () => {
+    const event = `${connection.id}/plain`
+    for (const [topic, id] of [
+      [connection.id, '__f__plain'],
+      [event, `__e__${event}`]
+    ]) {
+      await connection.call(agent, 'Counter/countdown', [id, 1])
+      const message = await until(
+        () => connection.on(topic).find(({ json }) => json.i === id),
+        'the callback'
+      )
+      assert.deepEqual(message.json, { a: [1], i: id, v: 3 })
+    }
+  })
+
+  context('that JSON can not represent', () => {
+    const received = id =>
+      connection.received.filter(({ json }) => json.i === id)
+    before(() =>
+      connection.call(agent, 'Device/__createShared__', ['device'])
+    )
+
+    it('is told to a receiver of protocol 4 (CALL-10, EV-22)', async () => {
+      const event = `${connection.id}/told`
+      for (const [what, id, topic] of [
+        ['callback', '__f__told', connection.id],
+        ['event', `__e__${event}`, event]
+      ]) {
+        await connection.call(agent, 'Device/device/tell', [id, false], { v: 4 })
+        const [message] = await until(() => {
+          const messages = received(id)
+          return messages.length && messages
+        }, 'the notice')
+        assert.equal(message.topic, topic)
+        assert.deepEqual(Object.keys(message.json).sort(), ['e', 'i', 'v'])
+        assert.match(
+          message.json.e.message,
+          new RegExp(`^The arguments of this ${what} cannot be encoded as JSON: `)
+        )
+      }
+    })
+
+    it('is not sent to an older one, who would not understand', async () => {
+      await connection.call(agent, 'Device/device/tell', ['__f__old', false])
+      // what comes after it has arrived
+      await connection.call(agent, 'Device/device/tell', ['__f__new', true])
+      await until(() => received('__f__new').length, 'the next callback')
+      assert.deepEqual(received('__f__old'), [])
+    })
   })
 
   it('of an event reaches the topic its id names', async () => {

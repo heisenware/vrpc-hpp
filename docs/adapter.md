@@ -99,6 +99,9 @@ VRPC_STATIC_FUNCTION(Scale, std::string, weigh, double)
 overload that is registered last is called. Callers see such overloads as one
 function, `weigh-number`.
 
+When no overload takes the arguments, the error names those there are:
+`Could not find function: weigh-string, there is weigh-number`.
+
 ### Instance names
 
 A name is refused when it is empty, contains `/`, `+`, `#` or a control

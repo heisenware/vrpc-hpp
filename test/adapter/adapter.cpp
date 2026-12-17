@@ -9,6 +9,7 @@
 #include <array>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -323,6 +324,9 @@ static json result(const json& value) {
   return j;
 }
 
+// What a function that returns nothing answers
+static const json nothing = json::object();
+
 static json error(const std::string& message) {
   json j = json::object();
   j["e"] = message;
@@ -533,13 +537,45 @@ TEST_CASE("what does not exist is an error") {
 
 TEST_CASE("wrong arguments are an error") {
   CHECK(call("Echo", "integer", args("1")) ==
-        error("Could not find function: integer-string"));
-  CHECK(call("Echo", "integer") == error("Could not find function: integer"));
+        error("Could not find function: integer-string, there is "
+              "integer-number"));
+  CHECK(call("Echo", "integer") ==
+        error("Could not find function: integer, there is integer-number"));
   CHECK(call("Echo", "integer", args(1, 2)) ==
-        error("Could not find function: integer-number:number"));
+        error("Could not find function: integer-number:number, there is "
+              "integer-number"));
+  CHECK(call("Echo", "nope", args(1)) ==
+        error("Could not find function: nope"));
+  // as it is listed, not as it is called
+  CHECK(call("Echo", "integer-number") ==
+        error("Could not find function: integer-number"));
   CHECK(is_error(call("Echo", "text", args(nullptr))));
   CHECK(is_error(call("Echo", "list", args(json::array({1, "x"})))));
-  CHECK(is_error(call("Echo", "integer", json{{"v", 1}})));
+  for (const json& no_list : {json{{"v", 1}}, json("x"), json(1), json()}) {
+    CHECK(call("Echo", "integer", no_list) ==
+          error("The arguments of a request must be an array"));
+  }
+}
+
+TEST_CASE("an error names every way to call the function") {
+  Fixture fixture;
+  REQUIRE(call("Account", "__createShared__", args("a")) == result("a"));
+  CHECK(call("Account", "__createShared__", args("b", true)) ==
+        error("Could not find function: __createShared__-string:boolean, "
+              "there is __createShared__-string, "
+              "__createShared__-string:number, "
+              "__createShared__-string:string:number"));
+}
+
+TEST_CASE("a request's own result or error does not come back") {
+  json j{{"c", "Echo"}, {"f", "integer"}, {"a", {1}}, {"r", 2}, {"e", "x"}};
+  LocalFactory::call(j);
+  CHECK(j["r"] == 1);
+  CHECK_FALSE(j.contains("e"));
+  j["a"] = {"x"};
+  LocalFactory::call(j);
+  CHECK(j.contains("e"));
+  CHECK_FALSE(j.contains("r"));
 }
 
 TEST_CASE("missing arguments count as none") {
@@ -565,7 +601,7 @@ TEST_CASE("an instance goes on after an exception") {
   Fixture fixture;
   REQUIRE(call("Account", "__createShared__", args("a", 5)) == result("a"));
   CHECK(call("a", "withdraw", args(9)) == error("not enough money"));
-  CHECK(call("a", "withdraw", args(2)) == result(nullptr));
+  CHECK(call("a", "withdraw", args(2)) == nothing);
   CHECK(call("a", "balance") == result(3));
 }
 
@@ -585,36 +621,41 @@ TEST_CASE("a callback tells its id, its receiver and its arguments") {
   REQUIRE(call("Caller", "__createShared__", args("c")) == result("c"));
 
   SUBCASE("one argument") {
-    CHECK(call("c", "number", args("__f__1")) == result(nullptr));
+    CHECK(call("c", "number", args("__f__1")) == nothing);
     REQUIRE(callbacks.size() == 1);
-    CHECK(callbacks[0]["a"] == json::array({7}));
-    CHECK(callbacks[0]["i"] == "__f__1");
-    CHECK(callbacks[0]["s"] == "d/h/c");
+    // and nothing else of the request, which may be large
+    CHECK(callbacks[0] == json{{"a", {7}}, {"i", "__f__1"}, {"s", "d/h/c"}});
+  }
+  SUBCASE("the version its receiver speaks, when the request has one") {
+    json j{{"c", "c"}, {"f", "number"}, {"a", {"__f__1"}}, {"v", 4}};
+    LocalFactory::call(j);
+    REQUIRE(callbacks.size() == 1);
+    CHECK(callbacks[0] == json{{"a", {7}}, {"i", "__f__1"}, {"v", 4}});
   }
   SUBCASE("taken by value") {
-    CHECK(call("c", "copied", args("__f__1")) == result(nullptr));
+    CHECK(call("c", "copied", args("__f__1")) == nothing);
     REQUIRE(callbacks.size() == 1);
     CHECK(callbacks[0]["a"] == json::array({7}));
   }
   SUBCASE("several arguments, a defined type among them") {
-    CHECK(call("c", "several", args("__f__1")) == result(nullptr));
+    CHECK(call("c", "several", args("__f__1")) == nothing);
     REQUIRE(callbacks.size() == 1);
     const json reading{{"unit", "bar"}, {"value", 1.5}, {"raw", {1, 2}}};
     CHECK(callbacks[0]["a"] == json::array({"x", reading}));
   }
   SUBCASE("no argument: an empty list") {
-    CHECK(call("c", "nothing", args("__f__1")) == result(nullptr));
+    CHECK(call("c", "nothing", args("__f__1")) == nothing);
     REQUIRE(callbacks.size() == 1);
     CHECK(callbacks[0]["a"] == json::array());
   }
   SUBCASE("between other arguments") {
-    CHECK(call("c", "between", args(1, "__f__1", 2)) == result(nullptr));
+    CHECK(call("c", "between", args(1, "__f__1", 2)) == nothing);
     REQUIRE(callbacks.size() == 1);
     CHECK(callbacks[0]["a"] == json::array({3}));
     CHECK(callbacks[0]["i"] == "__f__1");
   }
   SUBCASE("kept and called again and again, from any thread") {
-    CHECK(call("c", "keep", args("__f__1")) == result(nullptr));
+    CHECK(call("c", "keep", args("__f__1")) == nothing);
     CHECK(callbacks.empty());
     call("c", "use", args(1));
     call("c", "use", args(2));
@@ -625,6 +666,26 @@ TEST_CASE("a callback tells its id, its receiver and its arguments") {
       CHECK(callbacks[i]["i"] == "__f__1");
     }
   }
+}
+
+TEST_CASE("a callback may be called by several threads at once") {
+  Fixture fixture;
+  std::mutex mutex;
+  std::map<int, int> counts;
+  vrpc::Callback::register_callback_handler([&](const json& j) {
+    std::lock_guard<std::mutex> lock(mutex);
+    ++counts[j["a"][0].get<int>()];
+  });
+  REQUIRE(call("Caller", "__createShared__", args("c")) == result("c"));
+  REQUIRE(call("c", "keep", args("__f__1")) == nothing);
+  std::vector<std::thread> threads;
+  for (int i = 0; i < 4; ++i) {
+    threads.emplace_back([i] {
+      for (int k = 0; k < 200; ++k) call("c", "use", args(i));
+    });
+  }
+  for (auto& thread : threads) thread.join();
+  CHECK(counts == std::map<int, int>{{0, 200}, {1, 200}, {2, 200}, {3, 200}});
 }
 
 TEST_CASE("anything but an id is no callback") {

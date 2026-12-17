@@ -67,7 +67,8 @@ describe('The JavaScript client', () => {
       'fail',
       'fail_oddly',
       'name',
-      'ping'
+      'ping',
+      'tell'
     ])
   })
 

@@ -38,7 +38,19 @@ Simple struct holding configuration options needed for `VrpcAgent` construction.
 `broker` needs a scheme: `ssl://` or `mqtts://` for TLS, otherwise `tcp://` or
 `mqtt://`. An agent without a name is named
 `<user>-<path id>@<hostname>-<platform>-cpp`. Name agents explicitly in
-production.
+production. The names of domain and agent must not contain `/`, `+`, `#`, `*` or
+control characters.
+
+## What an agent answers
+
+The agent answers clients of its own domain only, and publishes nothing but
+below their connection ids. A broker that permits a client certain topics
+therefore confines it to those instances and functions.
+
+An exception of a bound function becomes the error its caller gets. Text in
+results and callbacks has to be UTF-8, as JSON requires it: a result in another
+encoding is answered with an error, and so is a callback to clients that know
+how to handle it (protocol 4). Older ones do not hear of it.
 
 ## Calls that block
 

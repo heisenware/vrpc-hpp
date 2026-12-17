@@ -32,7 +32,7 @@ include(FetchContent)
 FetchContent_Declare(
   vrpc
   GIT_REPOSITORY https://github.com/heisenware/vrpc-hpp.git
-  GIT_TAG        master
+  GIT_TAG        v3.1.3
 )
 FetchContent_MakeAvailable(vrpc)
 

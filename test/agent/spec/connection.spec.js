@@ -19,6 +19,7 @@ describe('The connection of an agent', () => {
   })
 
   context('after the broker was gone', () => {
+    let topic
     let broker
     let connection
     let agent
@@ -29,9 +30,8 @@ describe('The connection of an agent', () => {
       await earlier.ready(agent)
       await earlier.call(agent, 'Counter/__createShared__', ['shared', 5])
       await earlier.call(agent, 'Counter/__createIsolated__', ['isolated', 6])
-      await earlier.call(agent, 'Counter/shared/onValue', [
-        '__e__test/somebody/secret/s1'
-      ])
+      topic = `${earlier.id}/s1`
+      await earlier.call(agent, 'Counter/shared/onValue', [`__e__${topic}`])
       await broker.kill()
       await broker.start()
       connection = await Connection.open(broker)
@@ -56,10 +56,10 @@ describe('The connection of an agent', () => {
     })
 
     it('delivers the events somebody listened to before', async () => {
-      await connection.subscribe('test/somebody/secret/s1')
+      await connection.subscribe(topic)
       await connection.call(agent, 'Counter/shared/increment')
       const [event] = await until(() => {
-        const events = connection.on('test/somebody/secret/s1')
+        const events = connection.on(topic)
         return events.length && events
       }, 'the event')
       assert.deepEqual(event.json.a, [6])

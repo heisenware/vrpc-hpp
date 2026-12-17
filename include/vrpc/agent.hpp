@@ -205,9 +205,7 @@ class VrpcAgent {
     _client->set_keep_alive_sec(20);
     _client->set_will(mqtt::will(
         mqtt::allocate_buffer(_domain + "/" + _agent + "/__agentInfo__"),
-        mqtt::allocate_buffer(
-            json{{"status", "offline"}, {"hostname", VrpcAgent::get_hostname()}}
-                .dump()),
+        mqtt::allocate_buffer(make_agent_info("offline")),
         _qos | mqtt::retain::yes));
 
 #ifdef VRPC_USE_TLS
@@ -332,7 +330,7 @@ class VrpcAgent {
     auto is_done = done->get_future();
     // Runs at once when this is the MQTT thread already
     boost::asio::dispatch(_ioc, [this, done]() {
-      publish_offline();
+      publish_agent_info("offline");
       _client->disconnect(3s);
       _ioc.stop();
       done->set_value();
@@ -353,8 +351,8 @@ class VrpcAgent {
   struct Call {
     enum State { waiting, running, refused };
 
-    json request;        // becomes the answer, the worker's while it runs
-    json id;             // of the request, to answer ahead of the worker
+    json request;        // gets the result, the worker's while it runs
+    json answer;         // all but the result, which may come ahead of it
     std::string sender;  // empty when the agent itself calls
     std::string klass;
     std::string instance;
@@ -390,10 +388,11 @@ class VrpcAgent {
         _on_stuck(options.on_stuck),
         _overdue_timer(_ioc),
         _stuck_timer(_ioc) {
-    // TODO validate domain and agent
     if (_agent.empty()) {
       _agent = VrpcAgent::generate_agent_name();
     }
+    check_name("domain", _domain);
+    check_name("agent", _agent);
 // instantiate mqtt client
 #ifdef VRPC_USE_TLS
 
@@ -405,28 +404,48 @@ class VrpcAgent {
 
 #endif
     // register handler for vrpc callbacks
-    vrpc::Callback::register_callback_handler([&](const json& j) {
-      const std::string sender = j["s"].get<std::string>();
-      const std::string i = j.value("i", "");
+    vrpc::Callback::register_callback_handler(
+        [this](const json& j) { on_callback(j); });
+  }
 
-      std::string topic = sender;
-      // If the callback ID indicates it's an event, route it to the specific
-      // topic
-      if (i.rfind("__e__", 0) == 0) {
-        topic = i.substr(5);
-      }
+  // Both are levels of every topic (protocol, TOP-1)
+  static void check_name(const std::string& what, const std::string& name) {
+    if (!detail::is_topic_level(name) || name.find('*') != std::string::npos) {
+      throw std::invalid_argument("Invalid " + what + ": " +
+                                  detail::quote(name));
+    }
+  }
 
-      publish(topic, j.dump());
-    });
+  // Runs on whatever thread bound code calls back from, and must not throw
+  // there for what it was called with
+  void on_callback(const json& j) {
+    const std::string id = j.at("i").get<std::string>();
+    const bool is_event = is_subscription(id);
+    const std::string topic = is_event ? id.substr(5) : j.value("s", "");
+    // A program that calls the adapter itself may have left out the sender
+    if (!detail::is_topic(topic)) return;
+    json message{{"a", j.at("a")}, {"i", id}, {"v", VRPC_PROTOCOL_VERSION}};
+    std::string payload;
+    try {
+      payload = message.dump();
+    } catch (const std::exception& e) {
+      const std::string error = std::string("The arguments of this ") +
+                                (is_event ? "event" : "callback") +
+                                " cannot be encoded as JSON: " + e.what();
+      warn(error);
+      // Who speaks an older version would take the notice for a callback
+      // without arguments (protocol, CALL-10 and EV-22)
+      const auto v = j.find("v");
+      if (v == j.end() || !v->is_number() || v->get<double>() < 4) return;
+      message.erase("a");
+      message["e"] = {{"message", error}};
+      payload = message.dump();
+    }
+    publish(topic, payload);
   }
 
   // May be called from any thread
   void publish(const std::string& topic, const std::string& payload) {
-    // The id of an event is the choice of whoever asked for it
-    if (!detail::is_topic(topic)) {
-      warn("can not publish to " + detail::quote(topic) + ", it is no topic");
-      return;
-    }
     boost::asio::dispatch(_ioc, [this, topic, payload]() {
       _client->publish(topic, payload, _qos);
     });
@@ -476,7 +495,7 @@ class VrpcAgent {
   void announce() {
     if (_is_announced || !_unanswered.empty()) return;
     _is_announced = true;
-    publish_agent_info();
+    publish_agent_info("online");
     for (const auto& klass : LocalFactory::get_classes()) {
       publish_class_info(klass);
       publish_class_info_concise(klass);
@@ -504,10 +523,12 @@ class VrpcAgent {
     call->request = json::parse(contents);
     json& j = call->request;
     call->sender = j.at("s").get<std::string>();
-    if (!detail::is_topic(call->sender)) {
-      throw std::invalid_argument("the sender is no topic");
+    if (!is_connection(call->sender)) {
+      throw std::invalid_argument("the sender is no connection of this domain");
     }
-    call->id = j.value("i", json());
+    // Nothing of the request but its id (protocol, MSG-6)
+    call->answer["v"] = VRPC_PROTOCOL_VERSION;
+    if (j.contains("i")) call->answer["i"] = j["i"];
     call->klass = tokens[2];
     call->instance = tokens[3];
     call->function = tokens[4];
@@ -516,7 +537,11 @@ class VrpcAgent {
     // set function
     j["f"] = call->function;
 
-    if (_current && _current->is_overdue) {
+    if (has_foreign_subscription(j, call->sender)) {
+      refuse(call,
+             "A subscription id must name a topic under its sender's "
+             "connection id");
+    } else if (_current && _current->is_overdue) {
       refuse(call, "agent is busy: call to '" + _current->name() +
                        "' is running for " +
                        in_seconds(since(_current->started)));
@@ -527,6 +552,41 @@ class VrpcAgent {
     } else {
       enqueue(call);
     }
+  }
+
+  // Whether a request's sender is a connection of this domain, which has three
+  // levels. The agent publishes nowhere else but to its senders: they may not
+  // be allowed to publish everywhere it is (protocol, MSG-2 and SEC-2).
+  bool is_connection(const std::string& sender) const {
+    const size_t first = sender.find('/');
+    const size_t last = sender.rfind('/');
+    if (first == last || !detail::is_topic(sender)) return false;
+    const std::string id = sender.substr(last + 1);
+    return sender.substr(0, first) == _domain &&
+           detail::is_topic_level(sender.substr(first + 1, last - first - 1)) &&
+           detail::is_topic_level(id) && id != "__agentInfo__";
+  }
+
+  static bool is_subscription(const std::string& argument) {
+    return argument.compare(0, 5, "__e__") == 0;
+  }
+
+  // A subscription's id names its topic, one level below its sender (EV-1)
+  static bool has_foreign_subscription(const json& request,
+                                       const std::string& sender) {
+    const auto args = request.find("a");
+    if (args == request.end() || !args->is_array()) return false;
+    const std::string prefix = "__e__" + sender + "/";
+    for (const auto& arg : *args) {
+      if (!arg.is_string()) continue;
+      const std::string& id = arg.get_ref<const std::string&>();
+      if (is_subscription(id) &&
+          (id.compare(0, prefix.size(), prefix) != 0 ||
+           !detail::is_topic_level(id.substr(prefix.size())))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   void on_client_offline(const std::string& client) {
@@ -568,7 +628,7 @@ class VrpcAgent {
     } catch (...) {
       j["e"] = "Unknown exception";
     }
-    const std::string answer = encode(j);
+    const std::string answer = encode(*call);
     _VRPC_DEBUG << call->name() + " took " + in_seconds(since(started)) + ": " +
                        answer
                 << std::endl;
@@ -577,16 +637,27 @@ class VrpcAgent {
 
   // A result that JSON can not represent (text that is not UTF-8) must reach
   // the caller as error
-  static std::string encode(json& j) {
+  static std::string encode(const Call& call) {
+    const auto error = call.request.find("e");
+    if (error != call.request.end()) return encode_error(call, *error);
+    json answer = call.answer;
+    const auto result = call.request.find("r");
+    if (result != call.request.end()) answer["r"] = *result;
     try {
-      return j.dump();
+      return answer.dump();
     } catch (const std::exception& e) {
-      if (!j.contains("e")) {
-        j["e"] = std::string("Could not encode the result: ") + e.what();
-      }
-      j.erase("r");
-      return j.dump(-1, ' ', false, json::error_handler_t::replace);
+      return encode_error(
+          call,
+          std::string("The result cannot be encoded as JSON: ") + e.what());
     }
+  }
+
+  // An exception's text may come from the system, in an encoding of its own
+  static std::string encode_error(const Call& call,
+                                  const std::string& message) {
+    json answer = call.answer;
+    answer["e"] = {{"message", message}};
+    return answer.dump(-1, ' ', false, json::error_handler_t::replace);
   }
 
   void on_started(const CallPtr& call, const Clock::time_point& started) {
@@ -677,11 +748,7 @@ class VrpcAgent {
   }
 
   void answer_error(const Call& call, const std::string& message) {
-    publish(call.sender, json{{"i", call.id},
-                              {"s", call.sender},
-                              {"e", message},
-                              {"v", VRPC_PROTOCOL_VERSION}}
-                             .dump());
+    publish(call.sender, encode_error(call, message));
   }
 
   void wait_for_stuck(const CallPtr& call) {
@@ -705,7 +772,7 @@ class VrpcAgent {
         return;
       }
       warn("ending the process");
-      publish_offline();
+      publish_agent_info("offline");
       VrpcAgent::exit_now(VRPC_EXIT_CODE_STUCK);
     });
   }
@@ -720,13 +787,17 @@ class VrpcAgent {
     std::_Exit(code);
   }
 
-  void publish_offline() {
+  std::string make_agent_info(const std::string& status) const {
+    return json{{"status", status},
+                {"hostname", VrpcAgent::get_hostname()},
+                {"version", _version},
+                {"v", VRPC_PROTOCOL_VERSION}}
+        .dump();
+  }
+
+  void publish_agent_info(const std::string& status) {
     _client->publish(_domain + "/" + _agent + "/__agentInfo__",
-                     json{{"status", "offline"},
-                          {"hostname", VrpcAgent::get_hostname()},
-                          {"v", VRPC_PROTOCOL_VERSION}}
-                         .dump(),
-                     _qos | mqtt::retain::yes);
+                     make_agent_info(status), _qos | mqtt::retain::yes);
   }
 
   static bool parse_commandline(const std::vector<std::string>& args,
@@ -886,16 +957,6 @@ class VrpcAgent {
     return "va3" + std::to_string(std::hash<std::string>{}(h)).substr(0, 20);
   }
 
-  void publish_agent_info() {
-    json j;
-    j["status"] = "online";
-    j["hostname"] = VrpcAgent::get_hostname();
-    j["version"] = _version;
-    j["v"] = VRPC_PROTOCOL_VERSION;
-    const std::string t(_domain + "/" + _agent + "/__agentInfo__");
-    _client->publish(t, j.dump(), _qos | mqtt::retain::yes);
-  }
-
   std::vector<std::string> generate_topics() const {
     std::vector<std::string> topics;
     // Register all static functions
@@ -975,27 +1036,21 @@ class VrpcAgent {
     return output;
   }
 
+  // All of an instance's functions, also those it does not have: their callers
+  // get an error instead of waiting in vain (protocol, AG-2 and CALL-2)
+  std::string get_instance_topic(const std::string& klass,
+                                 const std::string& instance) const {
+    return _domain + "/" + _agent + "/" + klass + "/" + instance + "/+";
+  }
+
   void subscribe_to_instance(const std::string& klass,
                              const std::string& instance) {
-    for (auto function : LocalFactory::get_member_functions(klass)) {
-      function = VrpcAgent::remove_signature(function);
-      const std::string topic(_domain + "/" + _agent + "/" + klass + "/" +
-                              instance + "/" + function);
-      subscribe(topic);
-      _VRPC_DEBUG << "Subscribed to new topic: " << topic << std::endl;
-    }
+    subscribe(get_instance_topic(klass, instance));
   }
 
   void unsubscribe_from_instance(const std::string& klass,
                                  const std::string& instance) {
-    for (auto function : LocalFactory::get_member_functions(klass)) {
-      function = VrpcAgent::remove_signature(function);
-      const std::string topic(_domain + "/" + _agent + "/" + klass + "/" +
-                              instance + "/" + function);
-      _client->unsubscribe(topic);
-      _VRPC_DEBUG << "Unsubscribed from topic after deletion: " << topic
-                  << std::endl;
-    }
+    _client->unsubscribe(get_instance_topic(klass, instance));
   }
 
   void register_isolated_instance(const std::string& instance,

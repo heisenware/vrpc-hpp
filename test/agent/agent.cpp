@@ -78,6 +78,10 @@ class Device {
   void fail_oddly() { throw 42; }
   // ISO 8859-1, which JSON can not represent
   std::string name() const { return "Fr\xe4se"; }
+  void tell(const std::function<void(const std::string&)>& f,
+            bool is_readable) const {
+    f(is_readable ? "Fraese" : name());
+  }
 };
 
 // Has nothing to create
@@ -125,6 +129,11 @@ VRPC_CONST_MEMBER_FUNCTION(Device, int, ping)
 VRPC_MEMBER_FUNCTION(Device, void, fail)
 VRPC_MEMBER_FUNCTION(Device, void, fail_oddly)
 VRPC_CONST_MEMBER_FUNCTION(Device, std::string, name)
+VRPC_CONST_MEMBER_FUNCTION(Device,
+                           void,
+                           tell,
+                           VRPC_CALLBACK(const std::string&),
+                           bool)
 
 VRPC_STATIC_FUNCTION(Tools, int, twice, int)
 

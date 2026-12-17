@@ -155,7 +155,7 @@ class Broker {
 
 let agents = 0
 
-/** An agent process. Its domain is its own unless given. */
+/** An agent process. It answers connections of its own domain only. */
 class Agent {
   /**
    * @param {Broker} broker
@@ -165,11 +165,11 @@ class Agent {
    * @param {Object} [options.env] See agent.cpp
    * @param {String} [options.tlsScheme] Connects with TLS
    */
-  constructor (broker, args = [], { domain, env, tlsScheme } = {}) {
+  constructor (broker, args = [], { domain = 'test', env, tlsScheme } = {}) {
     const program = tlsScheme ? TEST_AGENT_TLS : TEST_AGENT
     if (!program) throw new Error('No agent to test, run test/agent/test.sh')
     this.name = `agent${++agents}`
-    this.domain = domain || `test.${crypto.randomBytes(4).toString('hex')}`
+    this.domain = domain
     this.topic = `${this.domain}/${this.name}`
     this.log = ''
     const url = tlsScheme
@@ -260,7 +260,7 @@ class Connection {
   }
 
   /**
-   * Sends a request and resolves with the answer: { r, e, i, ... }
+   * Sends a request and resolves with the answer: { r, i, v } or { e, i, v }
    * @param {Agent} agent
    * @param {String} target <class>/<instance>/<function>, or
    *   <class>/<function> for a static one
@@ -290,7 +290,7 @@ class Connection {
   /** Like request(), but resolves with the result and rejects with the error */
   async call (agent, target, args, options) {
     const { r, e } = await this.request(agent, target, args, options)
-    if (e !== undefined) throw new Error(e)
+    if (e !== undefined) throw new Error(e.message)
     return r
   }
 

@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 - `--version` prints the version of the library. It always printed 3.0.0.
 - **A number that does not fit its parameter is an error**: 3000000000 arrived as -1294967296 at an `int`, and 1.9 as 1. This holds within containers and types of `VRPC_DEFINE_TYPE`, too. 2.0 still is a 2.
 - **An instance can not be named like a class** (protocol, TOP-4), and not with `/`, `+`, `#` or a control character: creating it is answered with an error. Deleting an instance that was named like a class made the class unreachable until the agent was restarted.
+- **Answers carry the result or the error, the request's id and the protocol version, nothing else**. They repeated the whole request, arguments included, and the same went for callbacks and events. An error is an object `{ message }` instead of a text, as JavaScript agents send it since long. The answer of a function that returns nothing has no result instead of `null`.
+- **Only clients of its own domain are answered**, and an event has to lie below the connection id of who asks for it (protocol, MSG-2 and EV-1): a request could make an agent publish anywhere. All versions of vrpc-js and vrpc-py comply, vrpc-js before 3.7 except for its events.
+- **The names of domain and agent are checked**: `/`, `+`, `#`, `*` and control characters are refused.
 - **A broker needs its scheme**, also with a port: `localhost:1883` connected to another host than `localhost`.
 
 ### Fixed
@@ -37,7 +40,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 - **A callback without arguments** sent `null` instead of an empty list, as did the meta data of a documented function without parameters. A class without documentation has an empty object as meta data.
 - **The default agent name was random without a login**, e.g. in a container or a service. It names the user the agent runs as now.
 - **A constructor that throws ended the agent**: the caller gets the error now.
-- **A result that is not UTF-8 ended the agent**, e.g. an umlaut in ISO 8859-1: the caller gets an error now.
+- **A result that is not UTF-8 ended the agent**, e.g. an umlaut in ISO 8859-1: the caller gets an error now. A callback with such a text threw into the code that called it.
+- **A function that an instance does not have was not answered**, its caller waited for nothing. An error that says the arguments do not fit names those that do.
+- **A callback called by several threads at once** could mix up its arguments.
+- The agent's info told its version only while it was online.
 - **A malformed message ended the agent**: it is ignored with a warning now.
 - **Instances could not be reached after a reconnect**: the agent subscribed the topics of static functions again, but not those of existing instances.
 - **An exception not derived from `std::exception` ended the agent**: the caller gets `Unknown exception` now.

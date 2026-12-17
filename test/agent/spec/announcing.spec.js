@@ -186,8 +186,15 @@ describe('An agent announces', () => {
     )
   })
 
+  const offline = {
+    status: 'offline',
+    hostname: os.hostname(),
+    version: '1.2.3',
+    v: 3
+  }
+
   it('that it is offline when it ends', async () => {
-    const ending = new Agent(broker)
+    const ending = new Agent(broker, ['-v', '1.2.3'])
     await connection.ready(ending)
     connection.publish(`${ending.topic}/Process/__static__/end`, {
       a: [],
@@ -195,17 +202,15 @@ describe('An agent announces', () => {
       s: connection.id
     })
     assert.equal(await ending.ended, 0)
-    const info = await connection.agentInfo(ending, 'offline')
-    assert.equal(info.hostname, os.hostname())
+    assert.deepEqual(await connection.agentInfo(ending, 'offline'), offline)
     await newcomer(later => later.agentInfo(ending, 'offline'))
   })
 
   it('that it is offline when it dies', async () => {
-    const dying = new Agent(broker)
+    const dying = new Agent(broker, ['-v', '1.2.3'])
     await connection.ready(dying)
     await dying.kill()
-    const info = await connection.agentInfo(dying, 'offline')
-    assert.equal(info.hostname, os.hostname())
+    assert.deepEqual(await connection.agentInfo(dying, 'offline'), offline)
     await newcomer(later => later.agentInfo(dying, 'offline'))
   })
 })

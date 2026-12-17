@@ -372,21 +372,23 @@ template <typename R, typename... Args>
 struct CallbackT<std::function<R(Args...)>>
     : public std::enable_shared_from_this<CallbackT<std::function<R(Args...)>>>,
       public vrpc::Callback {
-  json _json;
-  std::string _callback_id;
+  // The callback's id, who receives it, and the protocol version they speak.
+  // Nothing else of the request, as a callback may be kept for long.
+  json _receiver;
 
-  CallbackT(const json& json, int index)
-      : _json(json), _callback_id(json["a"][index].get<std::string>()) {
-    _VRPC_DEBUG << "Constructed with: " << _json << " and " << _callback_id
-                << std::endl;
+  CallbackT(const json& request, int index) {
+    _receiver["i"] = request["a"][index].get<std::string>();
+    for (const auto& key : {"s", "v"}) {
+      if (request.contains(key)) _receiver[key] = request[key];
+    }
+    _VRPC_DEBUG << "Constructed callback: " << _receiver << std::endl;
   }
 
+  // May run on several threads at once
   void wrapper(Args... args) {
-    _json["a"] = pack(args...);
-    _json["i"] = _callback_id;
-    _VRPC_DEBUG << "Triggering callback: " << _callback_id
-                << " with payload: " << _json["a"] << std::endl;
-    detail::init<CallbackHandler>()(_json);
+    json message = _receiver;
+    message["a"] = pack(args...);
+    detail::init<CallbackHandler>()(message);
   }
 
   auto bind_wrapper() {
@@ -535,6 +537,11 @@ inline bool is_topic(const std::string& text) {
   }
   // Half of what MQTT allows leaves room for the levels around it
   return missing == 0 && !text.empty() && text.size() <= 0x7fff;
+}
+
+// Whether a text may be one level of such a topic
+inline bool is_topic_level(const std::string& text) {
+  return is_topic(text) && text.find('/') == std::string::npos;
 }
 
 // For messages, with what is not printable escaped
@@ -864,7 +871,6 @@ class MemberFunction<Klass, Lambda, void, Args...>
   virtual void do_call_function(json& json) {
     try {
       vrpc::call(_lambda(_ptr), vrpc::unpack<Args...>(json));
-      json["r"] = nullptr;
     } catch (const std::exception& e) {
       json["e"] = std::string(e.what());
     }
@@ -919,7 +925,6 @@ class StaticFunction<Lambda, void, Args...> : public FunctionOf<Args...> {
   virtual void do_call_function(json& json) {
     try {
       vrpc::call(_lambda(), vrpc::unpack<Args...>(json));
-      json["r"] = nullptr;
     } catch (const std::exception& e) {
       json["e"] = std::string(e.what());
     }
@@ -1182,10 +1187,21 @@ class LocalFactory {
     return json.dump();
   }
 
+  // Adds the result "r" or the error "e" to a request, neither for a function
+  // that returns nothing. The error is a text, as those who embed this library
+  // (VrpcNative of vrpc-js) expect it; on the wire it is an object.
   static void call(json& json) {
+    // What the request brought is no result of this call
+    json.erase("r");
+    json.erase("e");
+    if (!json.contains("a")) json["a"] = vrpc::json::array();
+    if (!json["a"].is_array()) {
+      json["e"] = "The arguments of a request must be an array";
+      return;
+    }
     const std::string context = json["c"].get<std::string>();
-    std::string function = json["f"].get<std::string>();
-    function += vrpc::get_signature(json["a"]);
+    const std::string name = json["f"].get<std::string>();
+    const std::string function = name + vrpc::get_signature(json["a"]);
     _VRPC_DEBUG << "Calling function: " << function
                 << " with payload: " << json["a"] << std::endl;
     Overloads overloads;
@@ -1198,8 +1214,9 @@ class LocalFactory {
         return;
       }
       const auto it_f = it_t->second.find(function);
-      if (it_f == it_t->second.end()) {
-        json["e"] = "Could not find function: " + function;
+      // A name that has a signature already is listed, but can not be called
+      if (it_f == it_t->second.end() || name.find('-') != std::string::npos) {
+        json["e"] = explain_missing(it_t->second, name, function);
         return;
       }
       overloads = it_f->second;
@@ -1256,6 +1273,24 @@ class LocalFactory {
     return it != names.end() && it->second.count(function_name) > 0;
   }
 
+  // Tells who calls a function with the wrong arguments which ones it takes
+  static std::string explain_missing(const StringFunctionMap& functions,
+                                     const std::string& name,
+                                     const std::string& function) {
+    std::set<std::string> others;
+    for (const auto& kv : functions) {
+      if (kv.first.substr(0, kv.first.find('-')) == name) {
+        others.insert(kv.first);
+      }
+    }
+    if (others.empty()) return "Could not find function: " + name;
+    std::string text = "Could not find function: " + function + ", there is ";
+    for (const auto& other : others) {
+      text += (other == *others.begin() ? "" : ", ") + other;
+    }
+    return text;
+  }
+
   // The overload that fits best, the most recent one among equals. It is also
   // the one to call when none fits: its error tells why.
   static std::shared_ptr<Function> choose(const Overloads& overloads,
@@ -1277,8 +1312,7 @@ class LocalFactory {
   // the registry with the names of classes (protocol, TOP-4)
   static void check_instance_name(const std::string& name) {
     const bool is_class = detail::init<LocalFactory>()._classes.count(name) > 0;
-    if (is_class || name == "__static__" || !detail::is_topic(name) ||
-        name.find('/') != std::string::npos) {
+    if (is_class || name == "__static__" || !detail::is_topic_level(name)) {
       throw std::invalid_argument(
           "Invalid instance name: " + detail::quote(name) +
           (is_class ? " is the name of a class" : ""));

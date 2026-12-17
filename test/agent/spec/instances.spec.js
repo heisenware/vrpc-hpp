@@ -25,6 +25,12 @@ describe('Instances', () => {
   const create = (to, kind, ...args) =>
     to.call(agent, `Counter/__create${kind}__`, args)
   const remove = (to, name) => to.call(agent, 'Counter/__delete__', [name])
+  // The agent no longer listens to it, so nobody answers
+  const assertUnserved = name =>
+    assert.rejects(
+      connection.request(agent, `Counter/${name}/value`, [], { ms: 300 }),
+      /^Error: Waited 300 ms for the answer/
+    )
 
   context('that are shared', () => {
     it('are announced, and served to everybody', async () => {
@@ -61,6 +67,7 @@ describe('Instances', () => {
       assert.equal(await remove(connection, 'short-lived'), true)
       await connection.classInfo(agent, 'Counter', lists(false))
       assert.equal(await alive(), before)
+      await assertUnserved('short-lived')
       assert.equal(await remove(connection, 'short-lived'), false)
       // the name is free again
       await create(connection, 'Shared', 'short-lived', 7)
@@ -102,6 +109,7 @@ describe('Instances', () => {
       assert.equal(await alive(), before + 1)
       assert.equal(await remove(connection, 'deleted'), true)
       assert.equal(await alive(), before)
+      await assertUnserved('deleted')
     })
 
     for (const [how, leave] of [
@@ -122,6 +130,7 @@ describe('Instances', () => {
           async () => (await alive()) === before + 2,
           'the two isolated ones to go'
         )
+        await assertUnserved(`first ${how}`)
         for (const name of [`shared ${how}`, `other ${how}`]) {
           const value = await connection.call(agent, `Counter/${name}/value`)
           assert.equal(value, 0)

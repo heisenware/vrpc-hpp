@@ -56,10 +56,51 @@ describe('A call', () => {
     it('with the id of the request, whatever that is', async () => {
       for (const i of ['some-id', 17, { a: [1] }]) {
         const answer = await connection.request(agent, 'Counter/next', [1], { i })
-        assert.deepEqual(answer.i, i)
-        assert.equal(answer.r, 2)
-        assert.equal(answer.v, 3)
+        assert.deepEqual(answer, { r: 2, i, v: 3 })
       }
+    })
+
+    it('with the version of the agent, not of the request (MSG-6)', async () => {
+      for (const v of [2, 4, undefined]) {
+        const { v: answered } = await connection.request(
+          agent,
+          'Counter/next',
+          [1],
+          { v }
+        )
+        assert.equal(answered, 3)
+      }
+    })
+
+    it('with nothing the request brought along (MSG-6)', async () => {
+      const brought = { r: 'result', e: 'error', more: 1, i: 'brought' }
+      assert.deepEqual(
+        await connection.request(agent, 'Counter/next', [1], brought),
+        { r: 2, i: 'brought', v: 3 }
+      )
+      assert.deepEqual(
+        await connection.request(agent, 'Device/device/fail', [], {
+          ...brought,
+          i: 'again'
+        }),
+        { e: { message: 'no such device' }, i: 'again', v: 3 }
+      )
+    })
+
+    it('without a result when the function has none (MSG-6)', async () => {
+      assert.deepEqual(
+        await connection.request(agent, 'Counter/countdown', ['__f__x', 0], {
+          i: 'void'
+        }),
+        { i: 'void', v: 3 }
+      )
+    })
+
+    it('without arguments as if there were none (MSG-3)', async () => {
+      const { r } = await connection.request(agent, 'Counter/alive', undefined, {
+        a: undefined
+      })
+      assert.equal(typeof r, 'number')
     })
 
     it('once, and in the order of the requests', async () => {
@@ -111,20 +152,70 @@ describe('A call', () => {
 
     it('when the arguments do not fit', async () => {
       await assert.rejects(connection.call(agent, 'Counter/next', ['1']), {
-        message: 'Could not find function: next-string'
+        message: 'Could not find function: next-string, there is next-number'
       })
-      await assert.rejects(connection.call(agent, 'Counter/next', []))
-      await assert.rejects(connection.call(agent, 'Counter/next', { x: 1 }))
+      await assert.rejects(connection.call(agent, 'Counter/next', []), {
+        message: 'Could not find function: next, there is next-number'
+      })
       await assert.rejects(connection.call(agent, 'Counter/next', [1.5]), {
         message: /^1\.5 does not fit/
       })
     })
 
-    it('when JSON can not represent the result', async () => {
+    it('when JSON can not represent the result (MSG-8)', async () => {
       await assert.rejects(
         connection.call(agent, 'Device/device/name'),
-        /Could not encode the result/
+        /The result cannot be encoded as JSON/
       )
+    })
+
+    it('when the arguments are no list (MSG-3)', async () => {
+      for (const a of [{ x: 1 }, 'x', 1, null]) {
+        await assert.rejects(connection.call(agent, 'Counter/next', a), {
+          message: 'The arguments of a request must be an array'
+        })
+      }
+    })
+
+    it('when the class does not list the function (CALL-1)', async () => {
+      for (const name of [
+        'nothing',
+        '__delete__',
+        'next', // a static one
+        'add-number' // how it is listed, not how it is called
+      ]) {
+        for (const args of [[], [1]]) {
+          await assert.rejects(
+            connection.call(agent, `Counter/counter/${name}`, args),
+            { message: `Could not find function: ${name}` }
+          )
+        }
+      }
+    })
+
+    it('when an event is not one of the sender (EV-1)', async () => {
+      const { id } = connection
+      for (const topic of [
+        'test/victim/secret/x',
+        `${agent.topic}/__agentInfo__`,
+        `${id}`,
+        `${id}/`,
+        `${id}/a/b`,
+        `${id}//a`,
+        `${id}/+`,
+        `${id}/\0`,
+        '#',
+        ''
+      ]) {
+        await assert.rejects(
+          connection.call(agent, 'Counter/countdown', [`__e__${topic}`, 1]),
+          {
+            message:
+              "A subscription id must name a topic under its sender's connection id"
+          }
+        )
+      }
+      assert.deepEqual(connection.statuses(agent), ['online'])
     })
   })
 
@@ -144,35 +235,48 @@ describe('A call', () => {
       for (const payload of ['no json', '', '5', '[]', 'null', '{"a":[1]}']) {
         connection.publish(topic(), payload)
       }
-      connection.publish(topic(), { a: [1], i: 1, s: 5 })
       await assertUnharmed()
     })
 
-    it('a sender that is no topic', async () => {
-      connection.publish(topic(), { a: [1], i: 1, s: '' })
-      await assertUnharmed()
-      connection.publish(topic(), { a: [1], i: 1, s: 'test/#' })
-      await assertUnharmed()
-      connection.publish(topic(), { a: [1], i: 1, s: 'test/\n/x' })
-      await assertUnharmed()
-      // whose presence the agent would subscribe to
-      connection.publish(`${agent.topic}/Counter/__static__/__createIsolated__`, {
-        a: ['nobodys'],
-        i: 1,
-        s: 'test/#'
-      })
-      await assertUnharmed()
-    })
-
-    it('an event that is no topic', async () => {
-      for (const id of ['__e__#', '__e__', '__e__test/\0/x']) {
-        connection.publish(`${agent.topic}/Counter/__static__/countdown`, {
-          a: [id, 2],
-          i: 1,
-          s: connection.id
-        })
-        await assertUnharmed()
+    it('a sender that is no connection of its domain (MSG-2)', async () => {
+      const alive = await connection.call(agent, 'Counter/alive')
+      // Everything the agent sends
+      const observer = await Connection.open(broker)
+      await observer.subscribe('#')
+      await observer.call(agent, 'Counter/next', [1])
+      const before = observer.received.length
+      const senders = [
+        `${agent.topic}/__agentInfo__`,
+        'other.domain/x/y',
+        'test/x',
+        'test/x/y/z',
+        'test//y',
+        'test/x/',
+        '/x/y',
+        'test/+/y',
+        'test/x/\n',
+        // longer than a topic may be
+        `test/${'x'.repeat(32766)}/${'y'.repeat(32766)}`,
+        '#',
+        '',
+        42,
+        null
+      ]
+      for (const s of senders) {
+        connection.publish(
+          `${agent.topic}/Counter/__static__/__createIsolated__`,
+          { a: ['nobodys'], i: 'ignored', s }
+        )
       }
+      await assertUnharmed()
+      assert.equal(await connection.call(agent, 'Counter/alive'), alive)
+      const answers = observer.received
+        .slice(before)
+        .filter(({ topic, json }) => {
+          return json.i === 'ignored' && topic.split('/').length !== 5
+        })
+      assert.deepEqual(answers, [])
+      await observer.end()
     })
   })
 })

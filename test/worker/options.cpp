@@ -133,6 +133,20 @@ TEST_CASE("a broker needs a scheme") {
   }
 }
 
+TEST_CASE("domain and agent have to be levels of an MQTT topic") {
+  for (const std::string name : {"a/b", "a+", "#", "*", "a\n"}) {
+    CAPTURE(name);
+    CHECK_THROWS_WITH_AS(parse({"-d", name}),
+                         ("Invalid domain: " + vrpc::json(name).dump()).c_str(),
+                         std::invalid_argument);
+    CHECK_THROWS_WITH_AS(parse({"-a", name}),
+                         ("Invalid agent: " + vrpc::json(name).dump()).c_str(),
+                         std::invalid_argument);
+  }
+  CHECK_THROWS_AS(parse({"-d", ""}), std::invalid_argument);
+  CHECK_NOTHROW(parse({"-d", "some.domain", "-a", "me@host-linux: 1"}));
+}
+
 #ifdef __linux__
 TEST_CASE("an agent without a name gets one that tells where it runs") {
   has_login = true;

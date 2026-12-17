@@ -58,8 +58,9 @@ C++14 only. Comments say why, not what.
 
 ## Releasing
 
-1. Version in `include/vrpc/adapter.hpp` (`VRPC_VERSION_*`) and twice in
-   `CMakeLists.txt`
+1. Version in `include/vrpc/adapter.hpp` (`VRPC_VERSION_*`), twice in
+   `CMakeLists.txt`, and once in `README.md` (`GIT_TAG`, the latest tag until
+   then)
 2. `CHANGELOG.md`: what a user of the library notices, with the date
 3. All tests above
 4. Tag `v<version>` on master
