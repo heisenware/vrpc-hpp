@@ -5055,6 +5055,10 @@ namespace vrpc
 template<typename ValueType, typename>
 struct adl_serializer
 {
+    // NOTE (vrpc-hpp): the original names the objects to_json and from_json of its
+    // namespace here. Since that namespace is vrpc, functions of these names are in
+    // it as well, those of VRPC_DEFINE_TYPE. Visual Studio would find them instead.
+
     /*!
     @brief convert a JSON value to any value type
 
@@ -5068,10 +5072,10 @@ struct adl_serializer
     */
     template<typename BasicJsonType, typename TargetType = ValueType>
     static auto from_json(BasicJsonType && j, TargetType& val) noexcept(
-        noexcept(::vrpc::from_json(std::forward<BasicJsonType>(j), val)))
-    -> decltype(::vrpc::from_json(std::forward<BasicJsonType>(j), val), void())
+        noexcept(detail::static_const<detail::from_json_fn>::value(std::forward<BasicJsonType>(j), val)))
+    -> decltype(detail::static_const<detail::from_json_fn>::value(std::forward<BasicJsonType>(j), val), void())
     {
-        ::vrpc::from_json(std::forward<BasicJsonType>(j), val);
+        detail::static_const<detail::from_json_fn>::value(std::forward<BasicJsonType>(j), val);
     }
 
     /*!
@@ -5088,10 +5092,10 @@ struct adl_serializer
     */
     template<typename BasicJsonType, typename TargetType = ValueType>
     static auto from_json(BasicJsonType && j) noexcept(
-    noexcept(::vrpc::from_json(std::forward<BasicJsonType>(j), detail::identity_tag<TargetType> {})))
-    -> decltype(::vrpc::from_json(std::forward<BasicJsonType>(j), detail::identity_tag<TargetType> {}))
+    noexcept(detail::static_const<detail::from_json_fn>::value(std::forward<BasicJsonType>(j), detail::identity_tag<TargetType> {})))
+    -> decltype(detail::static_const<detail::from_json_fn>::value(std::forward<BasicJsonType>(j), detail::identity_tag<TargetType> {}))
     {
-        return ::vrpc::from_json(std::forward<BasicJsonType>(j), detail::identity_tag<TargetType> {});
+        return detail::static_const<detail::from_json_fn>::value(std::forward<BasicJsonType>(j), detail::identity_tag<TargetType> {});
     }
 
     /*!
@@ -5105,10 +5109,10 @@ struct adl_serializer
     */
     template<typename BasicJsonType, typename TargetType = ValueType>
     static auto to_json(BasicJsonType& j, TargetType && val) noexcept(
-        noexcept(::vrpc::to_json(j, std::forward<TargetType>(val))))
-    -> decltype(::vrpc::to_json(j, std::forward<TargetType>(val)), void())
+        noexcept(detail::static_const<detail::to_json_fn>::value(j, std::forward<TargetType>(val))))
+    -> decltype(detail::static_const<detail::to_json_fn>::value(j, std::forward<TargetType>(val)), void())
     {
-        ::vrpc::to_json(j, std::forward<TargetType>(val));
+        detail::static_const<detail::to_json_fn>::value(j, std::forward<TargetType>(val));
     }
 };
 }  // namespace vrpc

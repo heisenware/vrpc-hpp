@@ -56,6 +56,7 @@ This version speaks protocol 4 of VRPC, as vrpc-js does since 3.15.0. Clients of
 
 ### Fixed
 
+- **Custom types work with Visual Studio**: `VRPC_DEFINE_TYPE` in the `vrpc` namespace, where the documentation wants it, did not compile with its default settings.
 - **`<vrpc/agent.hpp>` can be included more than once** in a file.
 - The headers of this library compile without warnings with `-Wall -Wextra -Wpedantic`, with C++20 as well.
 - The license of Boost and mqtt_cpp is included, as it asks for.

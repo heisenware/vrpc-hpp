@@ -576,7 +576,8 @@ TEST_CASE("wrong arguments are an error") {
         error("Could not find function: integer-number"));
   CHECK(is_error(call("Echo", "text", args(nullptr))));
   CHECK(is_error(call("Echo", "list", args(json::array({1, "x"})))));
-  for (const json& no_list : {json{{"v", 1}}, json("x"), json(1), json()}) {
+  const std::vector<json> no_lists{json{{"v", 1}}, json("x"), json(1), json()};
+  for (const json& no_list : no_lists) {
     CHECK(call("Echo", "integer", no_list) ==
           error("The arguments of a request must be an array"));
   }

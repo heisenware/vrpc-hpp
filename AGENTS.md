@@ -61,7 +61,10 @@ A new feature needs a test that fails without it.
 more address bits than GCC 13 knows.
 
 Windows matters: Visual Studio builds run in CI only, so look at that job after
-a push. Guard Windows code with `_WIN32`, not with `_MSC_VER`.
+a push. By default it looks names in templates up when they are used, not where
+they are written. Clang can do the same, try that before:
+`CXX=clang++ test/adapter/test.sh -fdelayed-template-parsing`. Guard Windows code
+with `_WIN32`, not with `_MSC_VER`.
 
 ## Style
 
