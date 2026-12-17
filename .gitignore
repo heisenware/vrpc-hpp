@@ -38,5 +38,6 @@ vrpc-bar-agent
 # Node.js
 node_modules
 
-# Claude Code, one person's settings
+# Settings of one person
+.vscode
 .claude/settings.local.json

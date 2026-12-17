@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation
+    url: https://github.com/heisenware/vrpc-hpp#documentation
+    about: Binding code, the agent, and examples
+  - name: How VRPC works
+    url: https://vrpc.io/docs/
+    about: Concepts, clients, and the protocol specification
+  - name: Security issue
+    url: https://github.com/heisenware/vrpc-hpp/blob/master/SECURITY.md
+    about: Please report security issues privately, as the security policy describes

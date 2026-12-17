@@ -1,0 +1,56 @@
+name: Bug
+description: Something does not work as documented - code, API or documentation
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time. Security issues do not belong here: please follow the [security policy](https://github.com/heisenware/vrpc-hpp/blob/master/SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: vrpc-hpp version
+      description: "`VRPC_VERSION_*` in `vrpc/adapter.hpp`, or what your agent prints for `--version`"
+      placeholder: "3.2.0"
+    validations:
+      required: true
+  - type: input
+    id: compiler
+    attributes:
+      label: Compiler and operating system
+      placeholder: "GCC 13.2 on Ubuntu 24.04, or Visual Studio 2022 on Windows 11, 32 bit"
+    validations:
+      required: true
+  - type: input
+    id: peers
+    attributes:
+      label: Client and MQTT broker
+      description: If it happens when an agent is called
+      placeholder: "vrpc-js 3.21.0, Mosquitto 2.0.22"
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+      description: Include the full error message. For a compilation error its first lines matter most.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected instead
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: How to reproduce it
+      description: Ideally a small class, its bindings, and the call.
+      render: cpp
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: What the agent prints. Compiled with `-DVRPC_DEBUG` (CMake `-DVRPC_ENABLE_DEBUG_LOGGING=ON`) it prints every message, arguments included.
+      render: text

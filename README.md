@@ -2,6 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![C++14](https://img.shields.io/badge/C++-14-blue.svg)](https://isocpp.org/)
+[![CI](https://github.com/heisenware/vrpc-hpp/actions/workflows/ci.yml/badge.svg)](https://github.com/heisenware/vrpc-hpp/actions/workflows/ci.yml)
 
 **Stop writing API boilerplate.** VRPC (Variadic Remote Procedure Call) allows you to call C++, Node.js, Python, and Arduino classes across any network as if they were local objects. It is perfect for microservices, IoT edge devices, and directly driving React frontends—without the need for REST, GraphQL, or WebSocket boilerplate.
 
@@ -16,13 +17,21 @@ This repository provides the **C++ Agent**, allowing you to non-intrusively bind
 - **MQTT-Powered NAT Traversal:** Built on top of robust MQTT, VRPC agents make outbound connections to your broker. No open firewall ports, no complex reverse proxies, and perfect resilience on unstable edge networks.
 - **Header-Only Core:** The binding adapter is lightweight and highly template-driven, seamlessly handling variadic arguments and complex data types via JSON serialization.
 
+## Requirements
+
+- A C++14 compiler. Tested are GCC and Clang on Linux (glibc and musl), Visual Studio and MinGW-w64 on Windows (32 and 64 bit).
+- An MQTT broker, e.g. Mosquitto
+- OpenSSL for encrypted connections, CMake 3.14 to build as described below
+
+Everything else comes along: Boost, an MQTT client and a JSON library, all of them headers only.
+
 ## Quick Start
 
 With VRPC, making a C++ class remotely accessible requires almost zero changes to your actual business logic. As a modern header-only library, integrating it into your project is trivial.
 
 ### 1. Integrate via CMake
 
-Add `vrpc-hpp` to your `CMakeLists.txt` using `FetchContent`. We safely bundle the necessary Boost dependencies by default (but will automatically use your system's Boost if you have one installed to prevent conflicts).
+Add `vrpc-hpp` to your `CMakeLists.txt` using `FetchContent`. The Boost headers it needs are bundled. If your system has Boost 1.71 or newer, its headers are used instead, so that no two versions meet in one program.
 
 ```cmake
 cmake_minimum_required(VERSION 3.14)
@@ -88,12 +97,16 @@ is worth it.
 #include <vrpc/adapter.hpp>
 #include "Foo.hpp"
 
+namespace vrpc {
+
 // Bind the constructor
 VRPC_CTOR(Foo, int)
 
 // Bind the member functions
 VRPC_MEMBER_FUNCTION(Foo, int, increment)
-VRPC_MEMBER_FUNCTION(Foo, vrpc::Registration, onValue, VRPC_CALLBACK(int))
+VRPC_MEMBER_FUNCTION(Foo, Registration, onValue, VRPC_CALLBACK(int))
+
+}  // namespace vrpc
 ```
 
 The agent is all that is left to write:
@@ -204,8 +217,8 @@ Write your performance-critical code in **C++**, your data-science scripts in **
 
 ## Contributing
 
-Contributions are welcome! Whether it's reporting a bug, proposing a new feature, or submitting a pull request, we'd love your help to make VRPC even better. Please read our [Contributing Guidelines](.github/CONTRIBUTING.md) to get started.
+Bug reports, suggestions and small fixes are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md). Please report security issues privately, as [SECURITY.md](SECURITY.md) describes. [AGENTS.md](AGENTS.md) introduces people and AI assistants to the code and its tests.
 
 ## License
 
-VRPC is released under the [MIT License](LICENSE).
+VRPC is released under the [MIT License](LICENSE). The bundled libraries keep [their own licenses](include/vrpc/THIRD_PARTY.md), which are as permissive.

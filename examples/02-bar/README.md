@@ -1,9 +1,8 @@
-# Example 2 - "At the Bar"
+# Example 2: A more realistic agent
 
 This example shows a more realistic case of a C++ application that
 is comprised of header and source files and using more advanced language
-data-types and constructs. By going through it, you will hopefully notice
-that creating VRPC bindings still remains a trivial task...
+data-types and constructs.
 
 > **NOTE**
 >

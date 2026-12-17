@@ -1,0 +1,9 @@
+# Third-party code: not ours to count or to review
+include/vrpc/boost/** linguist-vendored
+include/vrpc/mqtt/** linguist-vendored
+include/vrpc/mqtt.hpp linguist-vendored
+include/vrpc/json.hpp linguist-vendored
+test/doctest/** linguist-vendored
+
+# Run in Linux containers, also when checked out on Windows
+*.sh text eol=lf

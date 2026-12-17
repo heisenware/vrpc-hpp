@@ -1,4 +1,4 @@
-# Example 1 - "Foo'ed again"
+# Example 1: A first agent
 
 This is a very simple example demonstrating the basic steps needed to
 make existing C++ code remotely callable.
@@ -78,9 +78,9 @@ int main(int argc, char** argv) {
 ```
 
 Making functions remotely available takes nothing more than filling in some
-macros. See the reference documentation for all details.
+macros. See [Binding your code](../../docs/adapter.md) for all details.
 
-**IMPORTANT**: Always define the macros in the `vrpc` namespace.
+Put the macros into the `vrpc` namespace.
 
 ## STEP 3: Compilation
 

@@ -1,0 +1,27 @@
+name: Feature
+description: Something vrpc-hpp should do that it does not do yet
+labels: [feature]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please describe the need in an issue rather than a pull request, see [CONTRIBUTING.md](https://github.com/heisenware/vrpc-hpp/blob/master/CONTRIBUTING.md).
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you are trying to do, and what stands in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: How the code would look
+      description: An example of bindings, agent or client code that uses the feature.
+      render: cpp
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered
