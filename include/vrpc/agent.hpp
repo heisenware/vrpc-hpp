@@ -68,14 +68,18 @@ class VrpcAgent {
   boost::asio::io_context _ioc;
   boost::asio::io_context _calls;
 
-  // Isolated instances
-  typedef std::unordered_map<std::string,
-                             std::set<std::pair<std::string, std::string>>>
-      IsolatedInstances;
-  IsolatedInstances _isolated_instances;
+  struct Call;
+
+  // What a connection has here and leaves behind when it goes: isolated
+  // instances, and calls that are about to create one
+  struct Holding {
+    std::set<std::string> instances;
+    std::set<const Call*> creating;
+  };
+  // By connection. The presence of all of them is watched.
+  std::unordered_map<std::string, Holding> _holdings;
 
   // Calls the worker did not start yet, and the one it runs
-  struct Call;
   std::deque<std::shared_ptr<Call>> _waiting;
   std::shared_ptr<Call> _current;
 
@@ -114,7 +118,9 @@ class VrpcAgent {
   std::chrono::milliseconds _stuck_after;
 
  public:
-  // Describes a call to Options::on_stuck
+  // Describes a call to Options::on_stuck. When the instances of a connection
+  // that left are deleted, the instance is the id of the connection and there
+  // is no class.
   struct CallInfo {
     std::string class_name;
     std::string instance;  // "__static__" for a static function
@@ -346,14 +352,18 @@ class VrpcAgent {
   boost::asio::steady_timer _overdue_timer;
   boost::asio::steady_timer _stuck_timer;
   std::atomic<bool> _is_serving{false};
+  // Tells what is registered with the adapter when the agent is gone
+  const std::shared_ptr<void> _life = std::make_shared<int>();
 
   // A request on its way through the worker
   struct Call {
     enum State { waiting, running, refused };
 
-    json request;        // gets the result, the worker's while it runs
-    json answer;         // all but the result, which may come ahead of it
-    std::string sender;  // empty when the agent itself calls
+    json request;  // gets the result, the worker's while it runs
+    json answer;   // all but the result, which may come ahead of it
+    // Empty when the agent itself deletes what a connection left behind, whose
+    // id is in place of the instance then
+    std::string sender;
     std::string klass;
     std::string instance;
     std::string function;
@@ -403,9 +413,15 @@ class VrpcAgent {
     _client = mqtt::make_sync_client(_ioc, _broker.host, _broker.port);
 
 #endif
-    // register handler for vrpc callbacks
-    vrpc::Callback::register_callback_handler(
-        [this](const json& j) { on_callback(j); });
+    const std::weak_ptr<void> life = _life;
+    vrpc::Callback::register_callback_handler([this, life](const json& j) {
+      if (!life.expired()) on_callback(j);
+    });
+    LocalFactory::register_instance_handler(
+        [this, life](const LocalFactory::InstanceInfo& info, bool is_there) {
+          if (life.expired()) return;
+          boost::asio::post(_ioc, [=]() { on_instance(info, is_there); });
+        });
   }
 
   // Both are levels of every topic (protocol, TOP-1)
@@ -474,18 +490,12 @@ class VrpcAgent {
     _unanswered.clear();
     _is_announced = false;
     for (const auto& topic : generate_topics()) subscribe(topic);
-    // The broker knows nothing of an earlier connection: instances that were
-    // created since are to be subscribed again
-    for (const auto& klass : LocalFactory::get_classes()) {
-      for (const auto& instance : LocalFactory::get_instances(klass)) {
-        subscribe_to_instance(klass, instance);
-      }
+    // The broker knows nothing of an earlier connection
+    for (const auto& instance : LocalFactory::get_all_instances()) {
+      subscribe(get_topic(instance));
     }
-    for (const auto& client : _isolated_instances) {
-      subscribe(client.first + "/__clientInfo__");
-      for (const auto& p : client.second) {
-        subscribe_to_instance(p.second, p.first);
-      }
+    for (const auto& holding : _holdings) {
+      subscribe(get_presence_topic(holding.first));
     }
     announce();
   }
@@ -497,8 +507,7 @@ class VrpcAgent {
     _is_announced = true;
     publish_agent_info("online");
     for (const auto& klass : LocalFactory::get_classes()) {
-      publish_class_info(klass);
-      publish_class_info_concise(klass);
+      publish_class_infos(klass);
     }
   }
 
@@ -550,6 +559,10 @@ class VrpcAgent {
       refuse(call, "agent is busy: " + std::to_string(_max_queued_calls) +
                        " calls are waiting already");
     } else {
+      // Its sender may leave while it waits
+      if (call->function == "__createIsolated__") {
+        watch(call->sender).creating.insert(call.get());
+      }
       enqueue(call);
     }
   }
@@ -589,23 +602,66 @@ class VrpcAgent {
     return false;
   }
 
-  void on_client_offline(const std::string& client) {
-    const auto it = _isolated_instances.find(client);
-    if (it == _isolated_instances.end()) return;
-    const auto instances = it->second;
-    _isolated_instances.erase(it);
-    _client->unsubscribe(client + "/__clientInfo__");
-    for (const auto& p : instances) {
-      // Destructors belong on the worker, too
-      const auto call = std::make_shared<Call>();
-      call->klass = p.second;
-      call->instance = "__static__";
-      call->function = "__delete__";
-      call->request = {
-          {"c", p.second}, {"f", "__delete__"}, {"a", json::array({p.first})}};
-      enqueue(call);
-      unsubscribe_from_instance(p.second, p.first);
+  Holding& watch(const std::string& connection) {
+    const auto entry = _holdings.emplace(connection, Holding());
+    if (entry.second && _client->connected()) {
+      subscribe(get_presence_topic(connection));
     }
+    return entry.first->second;
+  }
+
+  void unwatch_if_idle(const std::string& connection) {
+    const auto it = _holdings.find(connection);
+    if (it == _holdings.end() || !it->second.instances.empty() ||
+        !it->second.creating.empty()) {
+      return;
+    }
+    _holdings.erase(it);
+    if (_client->connected()) {
+      _client->unsubscribe(get_presence_topic(connection));
+    }
+  }
+
+  // The call creates nothing any more
+  void settle(const Call& call) {
+    const auto it = _holdings.find(call.sender);
+    if (it == _holdings.end()) return;
+    it->second.creating.erase(&call);
+    unwatch_if_idle(call.sender);
+  }
+
+  // An instance came or went. What happens while there is no connection is
+  // made up for once there is one.
+  void on_instance(const LocalFactory::InstanceInfo& instance, bool is_there) {
+    if (!instance.owner.empty()) {
+      if (is_there) {
+        watch(instance.owner).instances.insert(instance.name);
+      } else {
+        const auto it = _holdings.find(instance.owner);
+        if (it != _holdings.end()) it->second.instances.erase(instance.name);
+        unwatch_if_idle(instance.owner);
+      }
+    }
+    if (!_client->connected()) return;
+    if (is_there) {
+      subscribe(get_topic(instance));
+    } else {
+      _client->unsubscribe(get_topic(instance));
+    }
+    if (!instance.is_isolated && _is_announced) {
+      publish_class_infos(instance.class_name);
+    }
+  }
+
+  void on_client_offline(const std::string& client) {
+    if (_holdings.erase(client) == 0) return;
+    _client->unsubscribe(get_presence_topic(client));
+    // Destructors belong on the worker, too. There this comes after the calls
+    // that the client sent before.
+    const auto call = std::make_shared<Call>();
+    call->instance = client;
+    call->function = "__delete__";
+    enqueue(call);
   }
 
   void enqueue(const CallPtr& call) {
@@ -622,7 +678,11 @@ class VrpcAgent {
     // NOTE: the json object is mutated during the call
     json& j = call->request;
     try {
-      LocalFactory::call(j);
+      if (call->sender.empty()) {
+        LocalFactory::delete_instances_of(call->instance);
+      } else {
+        LocalFactory::call(j);
+      }
     } catch (const std::exception& e) {
       j["e"] = std::string(e.what());
     } catch (...) {
@@ -686,35 +746,12 @@ class VrpcAgent {
     _current.reset();
     _overdue_timer.cancel();
     _stuck_timer.cancel();
-    // What the call did to instances holds, whether somebody waits for the
-    // answer or not
-    if (!call->request.contains("e")) update_instances(*call);
+    settle(*call);
     if (call->is_overdue) {
       warn("call to '" + call->name() + "' returned after " +
            in_seconds(since(call->started)) + ", nobody waits for it any more");
     } else if (!call->sender.empty()) {
       publish(call->sender, answer);
-    }
-  }
-
-  // Lifetime handling
-  void update_instances(const Call& call) {
-    if (call.function == "__createIsolated__") {
-      const auto instance = call.request.at("r").get<std::string>();
-      subscribe_to_instance(call.klass, instance);
-      register_isolated_instance(instance, call.klass, call.sender);
-    } else if (call.function == "__createShared__") {
-      const auto instance = call.request.at("r").get<std::string>();
-      subscribe_to_instance(call.klass, instance);
-      // Publish classInfo message (as number of instances changed)
-      publish_class_info(call.klass);
-      publish_class_info_concise(call.klass);
-    } else if (call.function == "__delete__" && !call.sender.empty()) {
-      const auto instance = call.request.at("a").at(0).get<std::string>();
-      unsubscribe_from_instance(call.klass, instance);
-      publish_class_info(call.klass);
-      publish_class_info_concise(call.klass);
-      unregister_isolated_instance(instance, call.klass, call.sender);
     }
   }
 
@@ -743,6 +780,7 @@ class VrpcAgent {
   }
 
   void refuse(const CallPtr& call, const std::string& reason) {
+    settle(*call);
     warn("refused call to '" + call->name() + "', " + reason);
     answer_error(*call, reason);
   }
@@ -984,6 +1022,11 @@ class VrpcAgent {
     return pos == std::string::npos ? function : function.substr(0, pos);
   }
 
+  void publish_class_infos(const std::string& klass) {
+    publish_class_info(klass);
+    publish_class_info_concise(klass);
+  }
+
   void publish_class_info(const std::string& klass) {
     json j;
     j["className"] = klass;
@@ -1038,50 +1081,13 @@ class VrpcAgent {
 
   // All of an instance's functions, also those it does not have: their callers
   // get an error instead of waiting in vain (protocol, AG-2 and CALL-2)
-  std::string get_instance_topic(const std::string& klass,
-                                 const std::string& instance) const {
-    return _domain + "/" + _agent + "/" + klass + "/" + instance + "/+";
+  std::string get_topic(const LocalFactory::InstanceInfo& instance) const {
+    return _domain + "/" + _agent + "/" + instance.class_name + "/" +
+           instance.name + "/+";
   }
 
-  void subscribe_to_instance(const std::string& klass,
-                             const std::string& instance) {
-    subscribe(get_instance_topic(klass, instance));
-  }
-
-  void unsubscribe_from_instance(const std::string& klass,
-                                 const std::string& instance) {
-    _client->unsubscribe(get_instance_topic(klass, instance));
-  }
-
-  void register_isolated_instance(const std::string& instance,
-                                  const std::string& klass,
-                                  const std::string& client_id) {
-    const auto it = _isolated_instances.find(client_id);
-    if (it != _isolated_instances.end()) {  // already seen
-      it->second.insert({instance, klass});
-    } else {  // new client
-      _isolated_instances[client_id].insert({instance, klass});
-      subscribe(client_id + "/__clientInfo__");
-    }
-    _VRPC_DEBUG << "Tracking lifetime of client: " << client_id << std::endl;
-  }
-
-  void unregister_isolated_instance(const std::string& instance,
-                                    const std::string& klass,
-                                    const std::string& client_id) {
-    const auto it = _isolated_instances.find(client_id);
-    if (it == _isolated_instances.end()) {
-      _VRPC_DEBUG << "Failed un-registerting not registered instance: "
-                  << instance << " on client: " << client_id << std::endl;
-      return;
-    }
-    it->second.erase({instance, klass});
-    if (it->second.size() == 0) {
-      _isolated_instances.erase(it);
-      _client->unsubscribe(client_id + "/__clientInfo__");
-      _VRPC_DEBUG << "Stopped tracking lifetime of client: " << client_id
-                  << std::endl;
-    }
+  static std::string get_presence_topic(const std::string& connection) {
+    return connection + "/__clientInfo__";
   }
 };
 }  // namespace vrpc

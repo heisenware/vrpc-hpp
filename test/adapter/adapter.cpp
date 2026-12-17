@@ -305,17 +305,26 @@ static json args(const Ts&... values) {
   return a;
 }
 
-// Only what the call adds: {"r": <result>} or {"e": <error>}
-static json call(const std::string& context,
-                 const std::string& function,
-                 const json& arguments = args()) {
-  json j{{"c", context}, {"f", function}, {"a", arguments}, {"s", "d/h/c"}};
+// Only what the call adds: {"r": <result>} or {"e": <error>}. Without a sender
+// it is the program itself that calls.
+static json call_as(const std::string& sender,
+                    const std::string& context,
+                    const std::string& function,
+                    const json& arguments = args()) {
+  json j{{"c", context}, {"f", function}, {"a", arguments}};
+  if (!sender.empty()) j["s"] = sender;
   LocalFactory::call(j);
   json answer = json::object();
   for (const auto& key : {"r", "e"}) {
     if (j.contains(key)) answer[key] = j[key];
   }
   return answer;
+}
+
+static json call(const std::string& context,
+                 const std::string& function,
+                 const json& arguments = args()) {
+  return call_as("d/h/c", context, function, arguments);
 }
 
 static json result(const json& value) {
@@ -348,7 +357,10 @@ struct Fixture {
     vrpc::Callback::register_callback_handler(
         [this](const json& j) { callbacks.push_back(j); });
   }
-  ~Fixture() { LocalFactory::delete_instances(); }
+  ~Fixture() {
+    LocalFactory::register_instance_handler(nullptr);
+    LocalFactory::delete_instances();
+  }
 };
 
 // ####################### Values #######################
@@ -739,6 +751,121 @@ TEST_CASE("creating under a name that exists keeps the instance") {
   CHECK(Account::alive == alive);
 }
 
+TEST_CASE("a create of a name that exists ignores everything else (INST-4)") {
+  Fixture fixture;
+  call("Account", "__createShared__", args("a", 5));
+  // there is no such constructor
+  CHECK(call("Account", "__createShared__", args("a", true)) == result("a"));
+  // and it stays what it is
+  CHECK(call("Caller", "__createShared__", args("a")) == result("a"));
+  CHECK(LocalFactory::get_instances("Caller").empty());
+  CHECK(call("a", "balance") == result(5));
+}
+
+TEST_CASE("an instance stays shared or isolated (INST-4)") {
+  Fixture fixture;
+  call("Account", "__createShared__", args("a"));
+  call("Account", "__createIsolated__", args("b"));
+  CHECK(call("Account", "__createIsolated__", args("a")) ==
+        error("Instance 'a' exists as a shared instance"));
+  CHECK(call("Account", "__createShared__", args("b")) ==
+        error("Instance 'b' exists as an isolated instance"));
+  CHECK(Account::alive == 2);
+}
+
+TEST_CASE("an isolated instance belongs to who created it (INST-3)") {
+  Fixture fixture;
+  const std::string owner = "d/h/owner";
+  const std::string other = "d/h/other";
+  const json refusal = error("Instance 'i' is isolated to another connection");
+  CHECK(call_as(owner, "Account", "__createIsolated__", args("i", 5)) ==
+        result("i"));
+  CHECK(call_as(owner, "i", "deposit", args(1)) == result(6));
+
+  CHECK(call_as(other, "i", "deposit", args(1)) == refusal);
+  // also for what it does not have
+  CHECK(call_as(other, "i", "nope") == refusal);
+  CHECK(call_as(other, "Account", "__createIsolated__", args("i")) == refusal);
+  CHECK(call_as(other, "Account", "__delete__", args("i")) == refusal);
+
+  // the program itself may do everything
+  CHECK(call_as("", "i", "balance") == result(6));
+  CHECK(call_as(owner, "Account", "__createIsolated__", args("i")) ==
+        result("i"));
+  CHECK(call_as(owner, "i", "balance") == result(6));
+  CHECK(call_as(owner, "Account", "__delete__", args("i")) == result(true));
+  // the name is free for anybody
+  CHECK(call_as(other, "Account", "__createIsolated__", args("i")) ==
+        result("i"));
+  CHECK(call_as(owner, "i", "balance") == refusal);
+}
+
+TEST_CASE("an isolated instance of the program is open to everybody") {
+  Fixture fixture;
+  CHECK(call_as("", "Account", "__createIsolated__", args("i", 5)) ==
+        result("i"));
+  CHECK(call("i", "balance") == result(5));
+  CHECK(LocalFactory::get_instances("Account").empty());
+  CHECK(call("Account", "__delete__", args("i")) == result(true));
+}
+
+TEST_CASE("an instance is deleted through its own class (INST-6)") {
+  Fixture fixture;
+  call("Account", "__createShared__", args("a"));
+  CHECK(call("Caller", "__delete__", args("a")) ==
+        error("Instance 'a' is not of class 'Caller'"));
+  CHECK(call("a", "balance") == result(0));
+  CHECK(call("Caller", "__delete__", args("nobody")) == result(false));
+}
+
+TEST_CASE("everything a connection holds can be deleted at once (INST-7)") {
+  Fixture fixture;
+  call_as("d/h/1", "Account", "__createIsolated__", args("a"));
+  call_as("d/h/1", "Caller", "__createIsolated__", args("b"));
+  call_as("d/h/1", "Account", "__createShared__", args("shared"));
+  call_as("d/h/2", "Account", "__createIsolated__", args("c"));
+  call_as("", "Account", "__createIsolated__", args("d"));
+  LocalFactory::delete_instances_of("d/h/1");
+  CHECK(call("a", "balance") == error("Could not find context: a"));
+  CHECK(call("b", "nope") == error("Could not find context: b"));
+  CHECK(call("shared", "balance") == result(0));
+  CHECK(call_as("d/h/2", "c", "balance") == result(0));
+  CHECK(call("d", "balance") == result(0));
+}
+
+TEST_CASE("every instance that comes or goes is told, once") {
+  Fixture fixture;
+  std::vector<std::string> told;
+  LocalFactory::register_instance_handler(
+      [&](const LocalFactory::InstanceInfo& i, bool is_there) {
+        told.push_back(std::string(is_there ? "+" : "-") + i.name + " " +
+                       i.class_name + (i.is_isolated ? " isolated " : "") +
+                       i.owner);
+        // the factory may be asked meanwhile
+        CHECK(has(LocalFactory::get_instances(i.class_name), i.name) ==
+              (is_there && !i.is_isolated));
+      });
+  typedef std::vector<std::string> Texts;
+  call("Account", "__createShared__", args("a"));
+  CHECK(told == Texts{"+a Account"});
+  call("Account", "__createShared__", args("a"));
+  call("Account", "__createIsolated__", args("a"));
+  call("Account", "__createShared__", args("bad", -1));
+  call("Account", "__delete__", args("nobody"));
+  call("Caller", "__delete__", args("a"));
+  CHECK(told.size() == 1);
+  call("Account", "__delete__", args("a"));
+  CHECK(told.back() == "-a Account");
+  call_as("d/h/1", "Account", "__createIsolated__", args("i"));
+  CHECK(told.back() == "+i Account isolated d/h/1");
+  LocalFactory::delete_instances_of("d/h/1");
+  CHECK(told.back() == "-i Account isolated d/h/1");
+  call("Account", "__createShared__", args("b"));
+  LocalFactory::delete_instances();
+  CHECK(told.back() == "-b Account");
+  CHECK(told.size() == 6);
+}
+
 TEST_CASE("a constructor that throws leaves nothing behind") {
   Fixture fixture;
   CHECK(call("Account", "__createShared__", args("a", -1)) ==
@@ -792,10 +919,11 @@ TEST_CASE("an instance name has to be a level of an MQTT topic") {
   Fixture fixture;
   for (const std::string& name :
        {std::string(), std::string("a/b"), std::string("#"), std::string("a#"),
-        std::string("+"), std::string("a+"), std::string("__static__"),
-        std::string("a\n"), std::string("a\0b", 3), std::string("\x7f"),
-        std::string("\xc2\x85"), std::string("\xef\xbf\xbe"),
-        std::string("\xef\xb7\x90"), std::string("\xf0\x9f\xbf\xbf")}) {
+        std::string("+"), std::string("a+"), std::string("*"),
+        std::string("a*"), std::string("__static__"), std::string("a\n"),
+        std::string("a\0b", 3), std::string("\x7f"), std::string("\xc2\x85"),
+        std::string("\xef\xbf\xbe"), std::string("\xef\xb7\x90"),
+        std::string("\xf0\x9f\xbf\xbf")}) {
     CAPTURE(name);
     CHECK(call("Account", "__createShared__", args(name)) ==
           error("Invalid instance name: " + json(name).dump()));
@@ -803,7 +931,7 @@ TEST_CASE("an instance name has to be a level of an MQTT topic") {
   }
   CHECK(Account::alive == 0);
   for (const std::string name :
-       {"a b", "a*", "a.b", "a:b", "*", "Z\xc3\xa4hler", "\xf0\x9f\x99\x82",
+       {"a b", "a.b", "a:b", "Z\xc3\xa4hler", "\xf0\x9f\x99\x82",
         "\xe6\x97\xa5\xe6\x9c\xac", "__a__", "$"}) {
     CAPTURE(name);
     CHECK(call("Account", "__createShared__", args(name)) == result(name));

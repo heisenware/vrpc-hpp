@@ -104,9 +104,30 @@ When no overload takes the arguments, the error names those there are:
 
 ### Instance names
 
-A name is refused when it is empty, contains `/`, `+`, `#` or a control
+A name is refused when it is empty, contains `/`, `+`, `#`, `*` or a control
 character, or is the name of a class. Instances your own program creates through
 `LocalFactory` are treated alike.
+
+## Shared and isolated instances
+
+A client creates an instance either shared or isolated:
+
+- A **shared** instance is there for every client and is listed. Creating it
+  again answers its name and changes nothing.
+- An **isolated** instance belongs to the connection that created it. Nobody else
+  can call or delete it, and it is deleted when that connection ends.
+
+Your own program may create instances, too, with `LocalFactory::call` and a
+request without a sender (`s`). They belong to nobody: every client can use them.
+The agent offers them as soon as they are there, and withdraws those your program
+deletes:
+
+```cpp
+vrpc::json request = {
+  {"c", "Foo"}, {"f", "__createShared__"}, {"a", {"my-foo", 41}}
+};
+vrpc::LocalFactory::call(request);  // adds the result "r" or the error "e"
+```
 
 ## Adding function and parameter documentation
 

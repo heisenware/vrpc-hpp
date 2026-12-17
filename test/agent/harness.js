@@ -11,6 +11,7 @@ const net = require('net')
 const os = require('os')
 const path = require('path')
 const mqtt = require('mqtt')
+const mqttPacket = require('mqtt-packet')
 
 // Set by test.sh
 const { TEST_AGENT, TEST_AGENT_TLS, TEST_LABEL = 'vrpc-hpp-test' } = process.env
@@ -153,6 +154,62 @@ class Broker {
   }
 }
 
+/**
+ * Stands in for a broker and for all clients towards a single agent, to see
+ * what the agent sends to the broker itself
+ */
+class FakeBroker {
+  /**
+   * @param {Object} [options]
+   * @param {Boolean} [options.isPatient] Grants subscriptions only when told
+   */
+  static async start ({ isPatient } = {}) {
+    const broker = new FakeBroker()
+    broker._received = []
+    broker._server = net.createServer(socket => {
+      broker._socket = socket
+      const parser = mqttPacket.parser()
+      parser.on('packet', packet => {
+        const { cmd, messageId } = packet
+        broker._received.push(packet)
+        if (cmd === 'connect') broker._send({ cmd: 'connack', returnCode: 0 })
+        if (cmd === 'subscribe' && !isPatient) broker.grant(messageId)
+        if (cmd === 'unsubscribe') broker._send({ cmd: 'unsuback', messageId })
+      })
+      socket.on('data', data => parser.parse(data))
+      socket.on('error', () => {})
+    })
+    await new Promise(resolve => broker._server.listen(0, '127.0.0.1', resolve))
+    broker.url = `mqtt://127.0.0.1:${broker._server.address().port}`
+    running.add(broker)
+    return broker
+  }
+
+  _send (packet) {
+    this._socket.write(mqttPacket.generate(packet))
+  }
+
+  /** The packets of one kind the agent sent, oldest first */
+  all (cmd) {
+    return this._received.filter(packet => packet.cmd === cmd)
+  }
+
+  grant (messageId) {
+    this._send({ cmd: 'suback', messageId, granted: [0] })
+  }
+
+  /** Delivers a message to the agent */
+  deliver (topic, payload) {
+    this._send({ cmd: 'publish', topic, payload: JSON.stringify(payload) })
+  }
+
+  async end () {
+    running.delete(this)
+    if (this._socket) this._socket.destroy()
+    await new Promise(resolve => this._server.close(resolve))
+  }
+}
+
 let agents = 0
 
 /** An agent process. It answers connections of its own domain only. */
@@ -205,11 +262,19 @@ class Agent {
 
 /** A connection that speaks the protocol by hand */
 class Connection {
+  /**
+   * @param {Broker} broker
+   * @param {Object} [options]
+   * @param {String} [options.domain]
+   * @param {String} [options.id] That of an earlier one, which comes back
+   * @param {String} [options.username]
+   * @param {String} [options.password]
+   */
   static async open (broker, options = {}) {
     const connection = new Connection()
     const id = crypto.randomBytes(8).toString('hex')
-    connection._domain = options.domain || 'test'
-    connection.id = `${connection._domain}/${id}/${crypto.randomUUID()}`
+    const { domain = 'test' } = options
+    connection.id = options.id || `${domain}/${id}/${crypto.randomUUID()}`
     connection.received = []
     connection._count = 0
     connection._client = mqtt.connect(broker.url, {
@@ -357,4 +422,12 @@ const mochaHooks = {
   }
 }
 
-module.exports = { Agent, Broker, Connection, mochaHooks, until, wait }
+module.exports = {
+  Agent,
+  Broker,
+  Connection,
+  FakeBroker,
+  mochaHooks,
+  until,
+  wait
+}

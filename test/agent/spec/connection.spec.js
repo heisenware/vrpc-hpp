@@ -19,6 +19,7 @@ describe('The connection of an agent', () => {
   })
 
   context('after the broker was gone', () => {
+    let id
     let topic
     let broker
     let connection
@@ -30,7 +31,8 @@ describe('The connection of an agent', () => {
       await earlier.ready(agent)
       await earlier.call(agent, 'Counter/__createShared__', ['shared', 5])
       await earlier.call(agent, 'Counter/__createIsolated__', ['isolated', 6])
-      topic = `${earlier.id}/s1`
+      id = earlier.id
+      topic = `${id}/s1`
       await earlier.call(agent, 'Counter/shared/onValue', [`__e__${topic}`])
       await broker.kill()
       await broker.start()
@@ -52,7 +54,16 @@ describe('The connection of an agent', () => {
 
     it('reaches the instances from before', async () => {
       assert.equal(await connection.call(agent, 'Counter/shared/value'), 5)
-      assert.equal(await connection.call(agent, 'Counter/isolated/value'), 6)
+      const owner = await Connection.open(broker, { id })
+      assert.equal(await owner.call(agent, 'Counter/isolated/value'), 6)
+      // and still knows whose they are
+      const alive = await connection.call(agent, 'Counter/alive')
+      await owner.end()
+      await until(
+        async () =>
+          (await connection.call(agent, 'Counter/alive')) === alive - 1,
+        'the isolated one to go'
+      )
     })
 
     it('delivers the events somebody listened to before', async () => {

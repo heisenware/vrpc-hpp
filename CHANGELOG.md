@@ -24,7 +24,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 - The agent does not print its password any more when it starts.
 - `--version` prints the version of the library. It always printed 3.0.0.
 - **A number that does not fit its parameter is an error**: 3000000000 arrived as -1294967296 at an `int`, and 1.9 as 1. This holds within containers and types of `VRPC_DEFINE_TYPE`, too. 2.0 still is a 2.
-- **An instance can not be named like a class** (protocol, TOP-4), and not with `/`, `+`, `#` or a control character: creating it is answered with an error. Deleting an instance that was named like a class made the class unreachable until the agent was restarted.
+- **An isolated instance belongs to the connection that created it** (protocol, INST-3): everybody who knew its name could call and delete it.
+- **An instance stays shared or isolated**: creating it as the other kind is an error. Creating one that exists ignores the arguments, also those no constructor takes.
+- **An instance is deleted through its own class**: deleting it through another one is an error.
+- **An instance can not be named like a class** (protocol, TOP-4), and not with `/`, `+`, `#`, `*` or a control character: creating it is answered with an error. Deleting an instance that was named like a class made the class unreachable until the agent was restarted.
 - **Answers carry the result or the error, the request's id and the protocol version, nothing else**. They repeated the whole request, arguments included, and the same went for callbacks and events. An error is an object `{ message }` instead of a text, as JavaScript agents send it since long. The answer of a function that returns nothing has no result instead of `null`.
 - **Only clients of its own domain are answered**, and an event has to lie below the connection id of who asks for it (protocol, MSG-2 and EV-1): a request could make an agent publish anywhere. All versions of vrpc-js and vrpc-py comply, vrpc-js before 3.7 except for its events.
 - **The names of domain and agent are checked**: `/`, `+`, `#`, `*` and control characters are refused.
@@ -41,6 +44,9 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 - **The default agent name was random without a login**, e.g. in a container or a service. It names the user the agent runs as now.
 - **A constructor that throws ended the agent**: the caller gets the error now.
 - **A result that is not UTF-8 ended the agent**, e.g. an umlaut in ISO 8859-1: the caller gets an error now. A callback with such a text threw into the code that called it.
+- **An isolated instance stayed forever when its client left before it was created**, e.g. because it waited for a call that blocks.
+- **Instances the program itself creates or deletes while the agent is online** were offered and withdrawn only after the next connect.
+- Class infos are published when something changed, and not for every create and delete.
 - **A function that an instance does not have was not answered**, its caller waited for nothing. An error that says the arguments do not fit names those that do.
 - **A callback called by several threads at once** could mix up its arguments.
 - The agent's info told its version only while it was online.

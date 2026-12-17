@@ -544,6 +544,13 @@ inline bool is_topic_level(const std::string& text) {
   return is_topic(text) && text.find('/') == std::string::npos;
 }
 
+// The connection that sent a request, empty when the program itself calls
+inline std::string get_sender(const json& request) {
+  const auto s = request.find("s");
+  const bool is_there = s != request.end() && s->is_string();
+  return is_there ? s->get<std::string>() : std::string();
+}
+
 // For messages, with what is not printable escaped
 inline std::string quote(const std::string& text) {
   return json(text).dump(-1, ' ', false, json::error_handler_t::replace);
@@ -951,7 +958,7 @@ class ConstructorFunction : public FunctionOf<Args...> {
 
   virtual void do_call_function(json& json) {
     try {
-      json["r"] = vrpc::call(_lambda, vrpc::unpack<Args...>(json));
+      json["r"] = vrpc::call(_lambda(json), vrpc::unpack<Args...>(json));
     } catch (const std::exception& e) {
       json["e"] = std::string(e.what());
     }
@@ -1013,13 +1020,30 @@ class LocalFactory {
   friend class Proxy;
   friend class MqttClient;
 
-  typedef std::unordered_map<std::string, Value> StringAnyMap;
+ public:
+  struct InstanceInfo {
+    std::string name;
+    std::string class_name;
+    // Shared ones are there for everybody, and class infos list them
+    bool is_isolated;
+    // The connection that created an isolated one and that it is there for.
+    // Empty if it was the program itself, then everybody may use it.
+    std::string owner;
+  };
+  typedef std::function<void(const InstanceInfo&, bool is_there)>
+      InstanceHandler;
+
+ private:
+  struct Instance {
+    Value object;
+    InstanceInfo info;
+  };
+  typedef std::unordered_map<std::string, Instance> Instances;
   // Several when JSON can not tell their parameters apart, e.g. int and double.
   // The most recent one is the last.
   typedef std::vector<std::shared_ptr<Function>> Overloads;
   typedef std::unordered_map<std::string, Overloads> StringFunctionMap;
   typedef std::unordered_map<std::string, StringFunctionMap> FunctionRegistry;
-  typedef std::unordered_map<std::string, std::string> SharedInstances;
   typedef std::unordered_map<std::string, json> MetaData;
   typedef std::unordered_map<std::string, std::set<std::string>> FunctionNames;
 
@@ -1029,10 +1053,8 @@ class LocalFactory {
   // Maps: instanceId or, for static functions, class_name => function_name =>
   // functionCallback
   FunctionRegistry _function_registry;
-  // Maps: instanceId => instanceObj
-  StringAnyMap _instances;
-  // Maps: instanceId => class_name
-  SharedInstances _shared_instances;
+  Instances _instances;
+  InstanceHandler _instance_handler;
   // Optional schema information
   MetaData _meta_data;
   // Maps: class_name => names of functions that have side effects although
@@ -1050,8 +1072,8 @@ class LocalFactory {
  public:
   template <typename Klass, typename... Args>
   static void register_constructor(const std::string& class_name) {
-    LocalFactory::inject_create_isolated_function<Klass, Args...>(class_name);
-    LocalFactory::inject_create_shared_function<Klass, Args...>(class_name);
+    LocalFactory::inject_create_function<Klass, Args...>(class_name, true);
+    LocalFactory::inject_create_function<Klass, Args...>(class_name, false);
     LocalFactory::inject_delete_function<Klass>(class_name);
   }
 
@@ -1100,10 +1122,30 @@ class LocalFactory {
     std::vector<std::string> instances;
     LocalFactory& rf = detail::init<LocalFactory>();
     std::lock_guard<std::mutex> lock(rf._mutex);
-    for (const auto& kv : rf._shared_instances) {
-      if (kv.second == class_name) instances.push_back(kv.first);
+    for (const auto& kv : rf._instances) {
+      const InstanceInfo& info = kv.second.info;
+      if (!info.is_isolated && info.class_name == class_name) {
+        instances.push_back(info.name);
+      }
     }
     return instances;
+  }
+
+  // Of every class, isolated ones included
+  static std::vector<InstanceInfo> get_all_instances() {
+    std::vector<InstanceInfo> instances;
+    LocalFactory& rf = detail::init<LocalFactory>();
+    std::lock_guard<std::mutex> lock(rf._mutex);
+    for (const auto& kv : rf._instances) instances.push_back(kv.second.info);
+    return instances;
+  }
+
+  // Is called for every instance that comes or goes, whoever made it, on the
+  // thread that does. One that goes may still be in its destructor.
+  static void register_instance_handler(const InstanceHandler& handler) {
+    LocalFactory& rf = detail::init<LocalFactory>();
+    std::lock_guard<std::mutex> lock(rf._mutex);
+    rf._instance_handler = handler;
   }
 
   static std::vector<std::string> get_member_functions(
@@ -1190,50 +1232,58 @@ class LocalFactory {
   // Adds the result "r" or the error "e" to a request, neither for a function
   // that returns nothing. The error is a text, as those who embed this library
   // (VrpcNative of vrpc-js) expect it; on the wire it is an object.
-  static void call(json& json) {
+  static void call(json& request) {
     // What the request brought is no result of this call
-    json.erase("r");
-    json.erase("e");
-    if (!json.contains("a")) json["a"] = vrpc::json::array();
-    if (!json["a"].is_array()) {
-      json["e"] = "The arguments of a request must be an array";
+    request.erase("r");
+    request.erase("e");
+    if (!request.contains("a")) request["a"] = json::array();
+    const json& args = request["a"];
+    if (!args.is_array()) {
+      request["e"] = "The arguments of a request must be an array";
       return;
     }
-    const std::string context = json["c"].get<std::string>();
-    const std::string name = json["f"].get<std::string>();
-    const std::string function = name + vrpc::get_signature(json["a"]);
-    _VRPC_DEBUG << "Calling function: " << function
-                << " with payload: " << json["a"] << std::endl;
+    const std::string context = request["c"].get<std::string>();
+    const std::string name = request["f"].get<std::string>();
+    const std::string function = name + vrpc::get_signature(args);
+    _VRPC_DEBUG << "Calling function: " << function << " with payload: " << args
+                << std::endl;
     Overloads overloads;
-    {
+    try {
       LocalFactory& rf = detail::init<LocalFactory>();
       std::lock_guard<std::mutex> lock(rf._mutex);
       const auto it_t = rf._function_registry.find(context);
       if (it_t == rf._function_registry.end()) {
-        json["e"] = "Could not find context: " + context;
-        return;
+        throw std::runtime_error("Could not find context: " + context);
       }
+      if (rf.is_answered(request, context, name)) return;
       const auto it_f = it_t->second.find(function);
       // A name that has a signature already is listed, but can not be called
       if (it_f == it_t->second.end() || name.find('-') != std::string::npos) {
-        json["e"] = explain_missing(it_t->second, name, function);
-        return;
+        throw std::runtime_error(explain_missing(it_t->second, name, function));
       }
       overloads = it_f->second;
+    } catch (const std::exception& e) {
+      request["e"] = std::string(e.what());
+      return;
     }
-    LocalFactory::choose(overloads, json["a"])->call_function(json);
+    LocalFactory::choose(overloads, args)->call_function(request);
   }
 
   // Deletes every instance, shared and isolated ones. Their destructors run on
   // the calling thread.
   static void delete_instances() {
-    LocalFactory& rf = detail::init<LocalFactory>();
-    std::vector<std::string> ids;
-    {
-      std::lock_guard<std::mutex> lock(rf._mutex);
-      for (const auto& kv : rf._instances) ids.push_back(kv.first);
+    for (const auto& info : LocalFactory::get_all_instances()) {
+      LocalFactory::delete_instance(info.name);
     }
-    for (const auto& id : ids) LocalFactory::delete_instance(id);
+  }
+
+  // The same for the isolated instances of one connection
+  static void delete_instances_of(const std::string& owner) {
+    for (const auto& info : LocalFactory::get_all_instances()) {
+      if (!owner.empty() && info.owner == owner) {
+        LocalFactory::delete_instance(info.name);
+      }
+    }
   }
 
   static void load_bindings(const std::string& path) {
@@ -1309,14 +1359,74 @@ class LocalFactory {
   }
 
   // An instance's name is a level of the topics it is called on, and shares
-  // the registry with the names of classes (protocol, TOP-4)
-  static void check_instance_name(const std::string& name) {
-    const bool is_class = detail::init<LocalFactory>()._classes.count(name) > 0;
-    if (is_class || name == "__static__" || !detail::is_topic_level(name)) {
+  // the registry with the names of classes. A '*' would select several
+  // (protocol, TOP-4).
+  void check_instance_name(const std::string& name) const {
+    const bool is_class = _classes.count(name) > 0;
+    if (is_class || name == "__static__" || !detail::is_topic_level(name) ||
+        name.find('*') != std::string::npos) {
       throw std::invalid_argument(
           "Invalid instance name: " + detail::quote(name) +
           (is_class ? " is the name of a class" : ""));
     }
+  }
+
+  static void check_owner(const InstanceInfo& info, const std::string& sender) {
+    if (sender.empty() || info.owner.empty() || sender == info.owner) return;
+    throw std::runtime_error("Instance '" + info.name +
+                             "' is isolated to another connection");
+  }
+
+  // What holds for a request before anything runs (protocol, INST-2 to INST-4
+  // and INST-6). Throws what refuses it, and returns true if it has its answer
+  // already. The caller holds the lock.
+  bool is_answered(json& request,
+                   const std::string& context,
+                   const std::string& function) const {
+    const std::string sender = detail::get_sender(request);
+    const auto called = _instances.find(context);
+    if (called != _instances.end()) {
+      check_owner(called->second.info, sender);
+      return false;
+    }
+    const bool is_delete = function == "__delete__";
+    const bool is_isolated = function == "__createIsolated__";
+    if (!is_delete && !is_isolated && function != "__createShared__") {
+      return false;
+    }
+    const json& args = request["a"];
+    if (args.empty() || !args[0].is_string()) return false;
+    const std::string name = args[0].get<std::string>();
+    if (!is_delete) check_instance_name(name);
+    const auto existing = _instances.find(name);
+    if (existing == _instances.end()) return false;
+    const InstanceInfo& info = existing->second.info;
+    if (is_delete) {
+      if (info.class_name != context) {
+        throw std::runtime_error("Instance '" + name + "' is not of class '" +
+                                 context + "'");
+      }
+      check_owner(info, sender);
+      return false;
+    }
+    if (info.is_isolated != is_isolated) {
+      throw std::runtime_error("Instance '" + name + "' exists as " +
+                               (is_isolated ? "a shared" : "an isolated") +
+                               " instance");
+    }
+    check_owner(info, sender);
+    request["r"] = name;
+    return true;
+  }
+
+  static void tell(const InstanceInfo& info, bool is_there) {
+    LocalFactory& rf = detail::init<LocalFactory>();
+    InstanceHandler handler;
+    {
+      std::lock_guard<std::mutex> lock(rf._mutex);
+      handler = rf._instance_handler;
+    }
+    if (handler) handler(info, is_there);
   }
 
   template <typename Klass>
@@ -1328,75 +1438,73 @@ class LocalFactory {
   }
 
   template <typename Klass, typename... Args>
-  static std::string create_instance(const std::string& class_name,
-                                     const std::string& instance_id,
-                                     const bool is_shared,
-                                     Args... args) {
-    LocalFactory::check_instance_name(instance_id);
+  static std::string create_instance(const InstanceInfo& info, Args... args) {
+    auto ptr = std::shared_ptr<Klass>(new Klass(args...));
     LocalFactory& rf = detail::init<LocalFactory>();
     {
       std::lock_guard<std::mutex> lock(rf._mutex);
-      if (rf._instances.count(instance_id)) return instance_id;
-    }
-    // Create instance
-    auto ptr = std::shared_ptr<Klass>(new Klass(args...));
-    std::lock_guard<std::mutex> lock(rf._mutex);
-    // Keep instance alive by saving the shared_ptr
-    if (!rf._instances.insert({instance_id, Value(ptr)}).second) {
-      return instance_id;
-    }
-    // Bind member functions
-    auto& functions = rf._function_registry[instance_id];
-    for (const auto& i : rf._class_function_registry[class_name]) {
-      for (const auto& overload : i.second) {
-        const auto function = overload->clone();
-        function->bind_instance(ptr);
-        functions[i.first].push_back(function);
+      // Keep instance alive by saving the shared_ptr. Another one may have
+      // come under its name while it was constructed, that stays.
+      if (!rf._instances.insert({info.name, {Value(ptr), info}}).second) {
+        return info.name;
+      }
+      // Bind member functions
+      auto& functions = rf._function_registry[info.name];
+      for (const auto& i : rf._class_function_registry[info.class_name]) {
+        for (const auto& overload : i.second) {
+          const auto function = overload->clone();
+          function->bind_instance(ptr);
+          functions[i.first].push_back(function);
+        }
       }
     }
-    if (is_shared) rf._shared_instances.insert({instance_id, class_name});
-    return instance_id;
+    LocalFactory::tell(info, true);
+    return info.name;
   }
 
-  static bool delete_instance(const std::string& instance_id) {
+  static bool delete_instance(const std::string& name) {
     LocalFactory& rf = detail::init<LocalFactory>();
     // Outlive the lock: the instance's destructor runs when they go
-    Value instance;
+    Instance instance;
     StringFunctionMap functions;
-    std::lock_guard<std::mutex> lock(rf._mutex);
-    const auto it = rf._instances.find(instance_id);
-    if (it == rf._instances.end()) return false;
-    instance.swap(it->second);
-    functions.swap(rf._function_registry[instance_id]);
-    rf._function_registry.erase(instance_id);
-    rf._instances.erase(it);
-    rf._shared_instances.erase(instance_id);
+    {
+      std::lock_guard<std::mutex> lock(rf._mutex);
+      const auto it = rf._instances.find(name);
+      if (it == rf._instances.end()) return false;
+      instance.object.swap(it->second.object);
+      instance.info = it->second.info;
+      functions.swap(rf._function_registry[name]);
+      rf._function_registry.erase(name);
+      rf._instances.erase(it);
+    }
+    LocalFactory::tell(instance.info, false);
     return true;
   }
 
+  // Creates the instance a request asks for
   template <typename Klass, typename... Args>
-  static void inject_create_isolated_function(const std::string& class_name) {
-    auto func = [=](const std::string& instance_id, Args... args) {
-      return LocalFactory::create_instance<Klass, Args...>(
-          class_name, instance_id, false, args...);
-    };
-    auto funcT = std::make_shared<
-        ConstructorFunction<decltype(func), const std::string&, Args...>>(func);
-    const std::string func_name("__createIsolated__" +
-                                vrpc::get_signature<std::string, Args...>());
-    LocalFactory::register_class_function(class_name, func_name, funcT);
-  }
+  struct Creator {
+    InstanceInfo info;
+
+    std::string operator()(const std::string& name, Args... args) {
+      info.name = name;
+      return LocalFactory::create_instance<Klass, Args...>(info, args...);
+    }
+  };
 
   template <typename Klass, typename... Args>
-  static void inject_create_shared_function(const std::string& class_name) {
-    auto func = [=](const std::string& instance_id, Args... args) {
-      return LocalFactory::create_instance<Klass, Args...>(
-          class_name, instance_id, true, args...);
+  static void inject_create_function(const std::string& class_name,
+                                     const bool is_isolated) {
+    auto func = [=](const json& request) {
+      return Creator<Klass, Args...>{
+          {"", class_name, is_isolated,
+           is_isolated ? detail::get_sender(request) : ""}};
     };
     auto funcT = std::make_shared<
         ConstructorFunction<decltype(func), const std::string&, Args...>>(func);
-    const std::string func_name("__createShared__" +
-                                vrpc::get_signature<std::string, Args...>());
+    const std::string func_name(
+        (is_isolated ? "__createIsolated__" : "__createShared__") +
+        vrpc::get_signature<std::string, Args...>());
     LocalFactory::register_class_function(class_name, func_name, funcT);
   }
 
@@ -1407,9 +1515,7 @@ class LocalFactory {
     // It is the same for every constructor
     LocalFactory& rf = detail::init<LocalFactory>();
     if (rf._function_registry[class_name].count(func_name)) return;
-    auto func = [](const std::string& instance_id) {
-      return LocalFactory::delete_instance(instance_id);
-    };
+    auto func = [](const json&) { return &LocalFactory::delete_instance; };
     auto funcT = std::make_shared<
         ConstructorFunction<decltype(func), const std::string&>>(func);
     LocalFactory::register_class_function(class_name, func_name, funcT);

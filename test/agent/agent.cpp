@@ -95,6 +95,12 @@ class Process {
   static std::shared_ptr<vrpc::VrpcAgent> agent;
   Process() = default;
   int unused() { return 0; }
+  // What a program does with instances without being asked by a client
+  static void change(const std::string& function, const std::string& name) {
+    vrpc::json call{{"c", "Counter"}, {"f", function}};
+    call["a"] = vrpc::json::array({name});
+    vrpc::LocalFactory::call(call);
+  }
   static void end() { agent->end(); }
 };
 std::shared_ptr<vrpc::VrpcAgent> Process::agent;
@@ -140,6 +146,11 @@ VRPC_STATIC_FUNCTION(Tools, int, twice, int)
 VRPC_CTOR(Process)
 VRPC_MEMBER_FUNCTION(Process, int, unused)
 VRPC_STATIC_FUNCTION(Process, void, end)
+VRPC_STATIC_FUNCTION(Process,
+                     void,
+                     change,
+                     const std::string&,
+                     const std::string&)
 }  // namespace vrpc
 
 // What only a program can set is switched on by the environment:
@@ -150,9 +161,7 @@ int main(int argc, char** argv) {
   const char* const instance = std::getenv("TEST_INSTANCE");
   if (instance) {
     options.on_worker_start = [instance] {
-      vrpc::json call{{"c", "Counter"}, {"f", "__createShared__"}};
-      call["a"] = vrpc::json::array({instance});
-      vrpc::LocalFactory::call(call);
+      Process::change("__createShared__", instance);
     };
   }
   if (std::getenv("TEST_KEEP_STUCK")) {
