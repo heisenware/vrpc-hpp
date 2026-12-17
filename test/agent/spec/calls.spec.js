@@ -2,7 +2,7 @@
 
 /* global describe, context, before, after, it */
 const assert = require('assert').strict
-const { Agent, Broker, Connection } = require('../harness')
+const { Agent, Broker, Connection, until } = require('../harness')
 
 // Requests and answers (protocol, sections 6 and 9)
 describe('A call', () => {
@@ -124,6 +124,110 @@ describe('A call', () => {
       await other.call(agent, 'Counter/next', [1])
       assert.equal(other.on(other.id).length, 1)
       await other.end()
+    })
+  })
+
+  context('to all instances', () => {
+    // Resolves with both answers
+    const callAll = async (className, args, special = '__callAll__') => {
+      const first = await connection.request(
+        agent,
+        `${className}/${special}`,
+        args
+      )
+      if (first.e) return first
+      assert.match(first.r, new RegExp(`^__p__${special}-.{8}-\\d+$`))
+      const [, second] = await until(() => {
+        const messages = connection
+          .on(connection.id)
+          .map(({ json }) => json)
+          .filter(({ r, i }) => r === first.r || i === first.r)
+        return messages.length > 1 && messages
+      }, 'the second answer')
+      assert.equal(second.i, first.r)
+      assert.equal(second.v, 4)
+      return second
+    }
+
+    before(async () => {
+      for (const [name, value] of [['line-1', 1], ['line-2', 2], ['pump', 3]]) {
+        await connection.call(agent, 'Counter/__createShared__', [name, value])
+      }
+      for (const name of ['device-1', 'device-2']) {
+        await connection.call(agent, 'Device/__createShared__', [name])
+      }
+    })
+
+    it('is answered as a promise, with one entry for each (ALL-2)', async () => {
+      const { r, e } = await callAll('Counter', ['value'])
+      assert.equal(e, undefined)
+      const values = Object.fromEntries(r.map(({ id, val }) => [id, val]))
+      assert.equal(values['line-1'], 1)
+      assert.equal(values.pump, 3)
+      assert.equal(r.length, Object.keys(values).length)
+    })
+
+    it('reaches those that match (ALL-4)', async () => {
+      for (const [selection, names] of [
+        ['line-*', ['line-1', 'line-2']],
+        [['pump', '*-1'], ['line-1', 'pump']],
+        ['nobody', []]
+      ]) {
+        const { r } = await callAll(
+          'Counter',
+          [selection, 'value'],
+          '__callMatching__'
+        )
+        assert.deepEqual(r.map(({ id }) => id), names)
+      }
+    })
+
+    it('tells which ones failed', async () => {
+      const { r } = await callAll(
+        'Device',
+        ['device-*', 'fail'],
+        '__callMatching__'
+      )
+      const err = { message: 'no such device' }
+      assert.deepEqual(r, [{ id: 'device-1', err }, { id: 'device-2', err }])
+    })
+
+    it('tells whose result JSON can not represent (MSG-8)', async () => {
+      await connection.call(agent, 'Echo/__createShared__', ['good'])
+      const { r } = await callAll(
+        'Device',
+        [['device-1'], 'name'],
+        '__callMatching__'
+      )
+      assert.equal(r.length, 1)
+      assert.equal(r[0].id, 'device-1')
+      assert.match(
+        r[0].err.message,
+        /^The result cannot be encoded as JSON: /
+      )
+    })
+
+    it('is refused at once when it makes no sense', async () => {
+      assert.deepEqual((await callAll('Counter', ['nothing'])).e, {
+        message: 'Could not find function: nothing'
+      })
+      const { e } = await callAll('Counter', ['', 'value'], '__callMatching__')
+      assert.match(e.message, /^Invalid selection: ""/)
+    })
+
+    it('has ids no other agent uses (CALL-6)', async () => {
+      const other = new Agent(broker)
+      await connection.ready(other)
+      const ids = []
+      for (const asked of [agent, agent, other]) {
+        const { r } = await connection.request(asked, 'Counter/__callAll__', [
+          'value'
+        ])
+        ids.push(r.split('-')[1])
+      }
+      assert.equal(ids[0], ids[1])
+      assert.notEqual(ids[0], ids[2])
+      await other.kill()
     })
   })
 

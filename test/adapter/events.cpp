@@ -670,6 +670,68 @@ TEST_CASE("once is called each time and keeps nothing (EV-21)") {
   CHECK_FALSE(LocalFactory::holds_anything(anna));
 }
 
+// ####################### Of all instances at once #######################
+
+TEST_CASE("all instances can be listened to with one subscription (ALL-3)") {
+  Fixture fixture;
+  call(anna, "Thermometer", "__createShared__", {"u"});
+  call(anna, "u", "set", {5});
+  const std::string id = sub(anna, "1");
+  const json entries{{{"id", "t"}, {"val", true}},
+                     {{"id", "u"}, {"val", true}}};
+  for (int i = 0; i < 2; ++i) {
+    CHECK(call(anna, "Thermometer", "__callAll__", {"onValue", id}) ==
+          result(entries));
+  }
+  // greeted by each
+  CHECK(fixture.take(id) == json::parse(R"([["t", 0], ["u", 5]])"));
+  // who listens to one of them does not hear its name
+  call(ben, "t", "onValue", {sub(ben, "1")});
+  CHECK(fixture.take(sub(ben, "1")) == json{{0}});
+  CHECK(held("t") == 1);
+  call(ben, "t", "set", {21});
+  CHECK(fixture.take(id) == json::array({json{"t", 21}}));
+  CHECK(fixture.take(sub(ben, "1")) == json{{21}});
+  CHECK(call("", "t", "__registrations__")["r"][0]["subscriptions"] ==
+        json{{{"label", nullptr}, {"callAll", true}},
+             {{"label", nullptr}, {"callAll", false}}});
+
+  SUBCASE("and withdrawn with one request") {
+    call(anna, "Thermometer", "__unsubscribe__", {id});
+    CHECK(held("t") == 1);
+    CHECK(held("u") == 0);
+  }
+  SUBCASE("and withdrawn at one") {
+    call(anna, "Thermometer", "__unsubscribe__",
+         {{{"id", id}, {"context", "u"}}});
+    CHECK(held("u") == 0);
+    call(anna, "t", "set", {22});
+    CHECK(fixture.take(id) == json::array({json{"t", 22}}));
+    // declared again, it is there again
+    call(anna, "Thermometer", "__callAll__", {"onValue", id});
+    CHECK(held("u") == 1);
+    CHECK(fixture.take(id) == json::array({json{"u", 5}}));
+  }
+  SUBCASE("and withdrawn by a remover") {
+    CHECK(call(anna, "Thermometer", "__callAll__", {"offValue", id}) ==
+          result(entries));
+    CHECK(held("t") == 1);
+    CHECK(held("u") == 0);
+  }
+  SUBCASE("and goes with its connection") {
+    LocalFactory::release_connection(anna);
+    CHECK(held("t") == 1);
+    CHECK(held("u") == 0);
+  }
+  SUBCASE("or at those that match") {
+    call(ben, "Thermometer", "__callMatching__",
+         {"u*", "onValue", sub(ben, "2")});
+    CHECK(fixture.take(sub(ben, "2")) == json::array({json{"u", 5}}));
+    call(anna, "t", "set", {22});
+    CHECK(fixture.take(sub(ben, "2")).empty());
+  }
+}
+
 // ####################### Listing and ending #######################
 
 TEST_CASE("registrations are listed without the ids (EV-19)") {

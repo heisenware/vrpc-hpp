@@ -130,6 +130,25 @@ vrpc::json request = {
 vrpc::LocalFactory::call(request);  // adds the result "r" or the error "e"
 ```
 
+## Calling all instances
+
+A client may call a function of all shared instances of a class at once, or of
+those whose names match. This needs no binding of its own. In JavaScript:
+
+```javascript
+await client.callAll({
+  agent: 'my-agent',
+  className: 'Foo',
+  functionName: 'increment',
+  instances: 'line-*' // or a list of names and patterns, all if left out
+})
+// [{ id: 'line-1', val: 42 }, { id: 'line-2', err: { message: 'stuck' } }]
+```
+
+The instances are called one after the other. One that fails does not keep the
+others from being called. Listeners and callbacks get the name of the instance as
+their first argument.
+
 ## Adding function and parameter documentation
 
 You may want to add function and parameter documentation to the bound functions

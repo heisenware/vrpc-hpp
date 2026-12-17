@@ -536,6 +536,61 @@ inline bool is_topic_level(const std::string& text) {
   return is_topic(text) && text.find('/') == std::string::npos;
 }
 
+// Whether a pattern matches a name: each '*' stands for any characters, also
+// for none, and everything else for itself (protocol, ALL-5). Takes no longer
+// than the product of both lengths, whatever they hold.
+inline bool is_matching(const std::string& pattern, const std::string& name) {
+  std::size_t p = 0;
+  std::size_t n = 0;
+  // The last '*', and where in the name what follows it was tried
+  std::size_t star = std::string::npos;
+  std::size_t tried = 0;
+  while (n < name.size()) {
+    if (p < pattern.size() && pattern[p] == '*') {
+      star = p++;
+      tried = n;
+    } else if (p < pattern.size() && pattern[p] == name[n]) {
+      ++p;
+      ++n;
+    } else if (star != std::string::npos) {
+      p = star + 1;
+      n = ++tried;
+    } else {
+      return false;
+    }
+  }
+  return pattern.find_first_not_of('*', p) == std::string::npos;
+}
+
+// A pattern, or a list of them of which one has to match (ALL-4)
+class Selection {
+  std::vector<std::string> _patterns;
+
+ public:
+  explicit Selection(const json& selection) {
+    const json list =
+        selection.is_array() ? selection : json::array({selection});
+    for (const auto& pattern : list) {
+      if (!pattern.is_string() || pattern.get<std::string>().empty()) {
+        _patterns.clear();
+        break;
+      }
+      _patterns.push_back(pattern.get<std::string>());
+    }
+    if (_patterns.empty()) {
+      throw std::invalid_argument("Invalid selection: " + selection.dump() +
+                                  " (a pattern or a list of them)");
+    }
+  }
+
+  bool has(const std::string& name) const {
+    for (const auto& pattern : _patterns) {
+      if (is_matching(pattern, name)) return true;
+    }
+    return false;
+  }
+};
+
 // The connection that sent a request, empty when the program itself calls
 inline std::string get_sender(const json& request) {
   const auto s = request.find("s");
@@ -1089,6 +1144,12 @@ class LocalFactory {
     LocalFactory::inject_create_function<Klass, Args...>(class_name, true);
     LocalFactory::inject_create_function<Klass, Args...>(class_name, false);
     LocalFactory::inject_delete_function<Klass>(class_name);
+    LocalFactory& rf = detail::init<LocalFactory>();
+    // Is there from the start, as an agent reads the registry on another thread
+    rf._class_function_registry[class_name];
+    // Listed only, the factory serves them itself
+    rf._function_registry[class_name]["__callAll__"];
+    rf._function_registry[class_name]["__callMatching__"];
   }
 
   template <typename Klass,
@@ -1265,29 +1326,17 @@ class LocalFactory {
       request["e"] = "The arguments of a request must be an array";
       return;
     }
-    const std::string context = request["c"].get<std::string>();
     const std::string name = request["f"].get<std::string>();
-    _VRPC_DEBUG << "Calling function: " << context << "::" << name
-                << " with payload: " << args << std::endl;
     LocalFactory& rf = detail::init<LocalFactory>();
-    Target target;
-    try {
-      if (!rf.find_target(request, context, name, target)) return;
-      if (detail::Events::is_declaration(args) && name != "once" &&
-          name != "prependOnceListener") {
-        rf.subscribe(request, target);
-        return;
+    if (name == "__callAll__" || name == "__callMatching__") {
+      try {
+        request["r"] = rf.call_all(request);
+      } catch (const std::exception& e) {
+        request["e"] = std::string(e.what());
       }
-    } catch (const std::exception& e) {
-      request["e"] = std::string(e.what());
-      return;
+    } else {
+      rf.call_one(request, false);
     }
-    detail::CallContext call_context;
-    call_context.get_emitter = [&](int index) {
-      return make_callback(request, index, target.is_alive);
-    };
-    LocalFactory::choose(target.overloads, args)
-        ->call_function(request, call_context);
   }
 
   // Deletes every instance, shared and isolated ones, and releases what static
@@ -1345,6 +1394,8 @@ class LocalFactory {
   struct Target {
     Overloads overloads;
     std::shared_ptr<std::atomic<bool>> is_alive;  // of an instance only
+    // Whether all instances are called, whose callbacks tell which one it was
+    bool is_of_all = false;
   };
 
   // Returns false for a request that needs no bound code, and has its answer.
@@ -1399,6 +1450,111 @@ class LocalFactory {
       return false;
     }
     return true;
+  }
+
+  void call_one(json& request, const bool is_of_all) {
+    const json& args = request["a"];
+    const std::string context = request["c"].get<std::string>();
+    const std::string name = request["f"].get<std::string>();
+    _VRPC_DEBUG << "Calling function: " << context << "::" << name
+                << " with payload: " << args << std::endl;
+    Target target;
+    target.is_of_all = is_of_all;
+    try {
+      if (!find_target(request, context, name, target)) return;
+      if (detail::Events::is_declaration(args) && name != "once" &&
+          name != "prependOnceListener") {
+        subscribe(request, target);
+        return;
+      }
+    } catch (const std::exception& e) {
+      request["e"] = std::string(e.what());
+      return;
+    }
+    detail::CallContext call_context;
+    call_context.get_emitter = [&](int index) {
+      return make_callback(request, index, target);
+    };
+    LocalFactory::choose(target.overloads, args)
+        ->call_function(request, call_context);
+  }
+
+  // Calls a function of all shared instances, or of those a selection has, one
+  // after the other (protocol, section 11). Returns what each of them answers.
+  json call_all(const json& request) {
+    const std::string class_name = request["c"].get<std::string>();
+    const std::string special = request["f"].get<std::string>();
+    json args = request["a"];
+    const auto take = [&] {
+      json first;
+      if (!args.empty()) {
+        first = args[0];
+        args.erase(0);
+      }
+      return first;
+    };
+    {
+      std::lock_guard<std::mutex> lock(_mutex);
+      const auto functions = _function_registry.find(class_name);
+      if (functions == _function_registry.end()) {
+        throw std::runtime_error("Could not find context: " + class_name);
+      }
+      if (!is_listed(functions->second, special)) {
+        throw std::runtime_error("Could not find function: " + special);
+      }
+    }
+    const bool is_selecting = special == "__callMatching__";
+    const detail::Selection selection(is_selecting ? take() : json("*"));
+    const json function = take();
+    if (!function.is_string()) {
+      throw std::invalid_argument("The function to call must be a string");
+    }
+    json call = request;
+    call["f"] = function;
+    call["a"] = args;
+    check_for_all(class_name, call);
+
+    std::set<std::string> names;
+    for (const auto& name : LocalFactory::get_instances(class_name)) {
+      if (selection.has(name)) names.insert(name);
+    }
+    json answers = json::array();
+    for (const auto& name : names) {
+      json one = call;
+      one["c"] = name;
+      json answer{{"id", name}};
+      try {
+        call_one(one, true);
+        if (one.contains("e")) answer["err"] = {{"message", one["e"]}};
+        if (one.contains("r")) answer["val"] = one["r"];
+      } catch (...) {
+        answer["err"] = {{"message", "Unknown exception"}};
+      }
+      answers.push_back(answer);
+    }
+    return answers;
+  }
+
+  // Throws for a function that no instance of the class could serve (ALL-1)
+  void check_for_all(const std::string& class_name, const json& call) {
+    const std::string name = call["f"].get<std::string>();
+    const json& args = call["a"];
+    // The class needs not have it, see answer_about_events()
+    if (detail::Events::is_declaration(args) &&
+        detail::Remover(name, call.value("v", json()))) {
+      return;
+    }
+    const std::string function = name + vrpc::get_signature(args);
+    std::lock_guard<std::mutex> lock(_mutex);
+    const auto& functions = _class_function_registry.at(class_name);
+    const bool is_callable =
+        functions.count(function) > 0 && name.find('-') == std::string::npos;
+    const bool is_removing = is_listed(functions, name) &&
+                             (name == "off" || name == "removeListener" ||
+                              name == "removeAllListeners");
+    if (!is_callable && !is_removing) {
+      throw std::runtime_error(explain_missing(functions, name, function));
+    }
   }
 
   static bool is_listed(const StringFunctionMap& functions,
@@ -1531,20 +1687,21 @@ class LocalFactory {
   }
 
   // Sends what a one-shot callback is called with to the sender of its request
-  static detail::Emitter make_callback(
-      const json& request,
-      int index,
-      const std::shared_ptr<std::atomic<bool>>& is_alive) {
+  static detail::Emitter make_callback(const json& request,
+                                       int index,
+                                       const Target& target) {
     // The callback's id, who receives it, and the protocol version they speak.
     // Nothing else of the request, as a callback may be kept for long.
     json receiver{{"i", request["a"][index].get<std::string>()}};
     for (const auto& key : {"s", "v"}) {
       if (request.contains(key)) receiver[key] = request[key];
     }
-    return [receiver, is_alive](const json& args) {
+    const auto is_alive = target.is_alive;
+    const json instance = target.is_of_all ? request["c"] : json();
+    return [receiver, is_alive, instance](const json& args) {
       if (is_alive && !*is_alive) return;
       json message = receiver;
-      message["a"] = args;
+      message["a"] = detail::name_instance(instance, args);
       detail::init<CallbackHandler>()(message);
     };
   }
@@ -1585,13 +1742,13 @@ class LocalFactory {
   // Calls an event function for the first subscription, and adds further ones
   void subscribe(json& request, const Target& target) {
     const json& args = request["a"];
-    const auto declaration = _events.declare(request);
+    const auto declaration = _events.declare(request, target.is_of_all);
     const auto& source = declaration.source;
     if (declaration.is_first) {
       detail::CallContext call_context;
       call_context.get_emitter = [&](int index) {
         if (!detail::is_subscription(args[index])) {
-          return make_callback(request, index, target.is_alive);
+          return make_callback(request, index, target);
         }
         std::size_t listener = 0;
         for (int i = 0; i < index; ++i) {
@@ -1652,7 +1809,7 @@ class LocalFactory {
       }
       // Bind member functions
       auto& functions = rf._function_registry[info.name];
-      for (const auto& i : rf._class_function_registry[info.class_name]) {
+      for (const auto& i : rf._class_function_registry.at(info.class_name)) {
         for (const auto& overload : i.second) {
           const auto function = overload->clone();
           function->bind_instance(ptr);

@@ -162,6 +162,7 @@ class Failing {
   explicit Failing(int) { throw std::runtime_error("constructor"); }
   void nothing() { throw std::runtime_error("nothing"); }
   int value() { throw std::runtime_error("value"); }
+  void odd() { throw 42; }
   static void static_nothing() { throw std::runtime_error("static nothing"); }
   static int static_value() { throw std::runtime_error("static value"); }
 };
@@ -279,6 +280,7 @@ VRPC_CTOR(Failing)
 VRPC_CTOR(Failing, int)
 VRPC_MEMBER_FUNCTION(Failing, void, nothing)
 VRPC_MEMBER_FUNCTION(Failing, int, value)
+VRPC_MEMBER_FUNCTION(Failing, void, odd)
 VRPC_STATIC_FUNCTION(Failing, void, static_nothing)
 VRPC_STATIC_FUNCTION(Failing, int, static_value)
 
@@ -957,6 +959,141 @@ TEST_CASE("bound code may use the factory") {
   CHECK(call("Curious", "__delete__", args("c")) == result(true));
 }
 
+// ####################### Calling all instances #######################
+
+// An entry of the answer
+static json entry(const std::string& id, const json& value) {
+  return {{"id", id}, {"val", value}};
+}
+
+static json failed(const std::string& id, const std::string& message) {
+  return {{"id", id}, {"err", {{"message", message}}}};
+}
+
+TEST_CASE("all shared instances of a class are called (ALL-1, ALL-2)") {
+  Fixture fixture;
+  CHECK(call("Account", "__callAll__", args("balance")) ==
+        result(json::array()));
+  call("Account", "__createShared__", args("b", 2));
+  call("Account", "__createShared__", args("a", 1));
+  call("Account", "__createShared__", args("c", 30));
+  call("Account", "__createIsolated__", args("i", 9));
+  call("Caller", "__createShared__", args("other"));
+  CHECK(call("Account", "__callAll__", args("balance")) ==
+        result({entry("a", 1), entry("b", 2), entry("c", 30)}));
+  CHECK(call("Account", "__callAll__", args("deposit", 1)) ==
+        result({entry("a", 2), entry("b", 3), entry("c", 31)}));
+  // each for itself
+  CHECK(call("Account", "__callAll__", args("withdraw", 3)) ==
+        result({failed("a", "not enough money"), json{{"id", "b"}},
+                json{{"id", "c"}}}));
+  CHECK(call("i", "balance") == result(9));
+}
+
+TEST_CASE("only what the class lists can be called on all (ALL-1)") {
+  Fixture fixture;
+  call("Account", "__createShared__", args("a"));
+  for (const std::string name :
+       {"nope", "__delete__", "__registrations__", "__end__", "__callAll__",
+        "__unsubscribe__", "deposit-number", ""}) {
+    CAPTURE(name);
+    for (const json& arguments : {args(name), args(name, "a")}) {
+      CHECK(call("Account", "__callAll__", arguments) ==
+            error("Could not find function: " + name));
+    }
+  }
+  CHECK(call("Account", "__callAll__", args("deposit", "x")) ==
+        error("Could not find function: deposit-string, there is "
+              "deposit-number"));
+  for (const json& arguments : {args(), args(1), args(nullptr)}) {
+    CHECK(call("Account", "__callAll__", arguments) ==
+          error("The function to call must be a string"));
+  }
+  CHECK(call("a", "__callAll__", args("balance")) ==
+        error("Could not find function: __callAll__"));
+  CHECK(call("a", "balance") == result(0));
+}
+
+TEST_CASE("an odd exception concerns its instance only") {
+  Fixture fixture;
+  call("Failing", "__createShared__", args("a"));
+  call("Failing", "__createShared__", args("b"));
+  CHECK(call("Failing", "__callAll__", args("odd")) ==
+        result({failed("a", "Unknown exception"),
+                failed("b", "Unknown exception")}));
+}
+
+TEST_CASE("a selection calls those it matches (ALL-4, ALL-5)") {
+  Fixture fixture;
+  for (const std::string name :
+       {"line-1", "line-2", "line-", "pump-1", "a.b", "Line-1"}) {
+    call("Account", "__createShared__", args(name));
+  }
+  call("Account", "__createIsolated__", args("line-3"));
+  const auto select = [](const json& selection) {
+    const json answer =
+        call("Account", "__callMatching__", args(selection, "balance"));
+    REQUIRE(answer.contains("r"));
+    std::string names;
+    for (const auto& e : answer["r"]) names += e["id"].get<std::string>() + " ";
+    return names;
+  };
+  CHECK(select("*") == "Line-1 a.b line- line-1 line-2 pump-1 ");
+  CHECK(select("line-*") == "line- line-1 line-2 ");
+  CHECK(select("*-1") == "Line-1 line-1 pump-1 ");
+  CHECK(select("l*n*-*1") == "line-1 ");
+  CHECK(select("**") == select("*"));
+  CHECK(select("line-1") == "line-1 ");
+  CHECK(select("line") == "");
+  // nothing else is special
+  CHECK(select("line-?") == "");
+  CHECK(select("a?b") == "");
+  CHECK(select("line-[12]") == "");
+  // a list, of which one may match
+  CHECK(select(json::array({"pump-1", "line-*", "line-1"})) ==
+        "line- line-1 line-2 pump-1 ");
+  CHECK(select(json::array({"x"})) == "");
+  // no backtracking a name could make explode
+  call("Account", "__createShared__", args(std::string(20000, 'a')));
+  std::string pattern;
+  for (int i = 0; i < 1000; ++i) pattern += "a*";
+  CHECK(select(pattern + "b") == "");
+}
+
+TEST_CASE("what is no selection is an error") {
+  Fixture fixture;
+  call("Account", "__createShared__", args("a"));
+  for (const json& selection :
+       {json(""), json::array(), json::array({""}), json::array({"a", 1}),
+        json(42), json(), json{{"a", 1}}}) {
+    CHECK(call("Account", "__callMatching__", args(selection, "balance")) ==
+          error("Invalid selection: " + selection.dump() +
+                " (a pattern or a list of them)"));
+  }
+  CHECK(call("Account", "__callMatching__") ==
+        error("Invalid selection: null (a pattern or a list of them)"));
+  CHECK(call("Account", "__callMatching__", args("*")) ==
+        error("The function to call must be a string"));
+  CHECK(call("Account", "__callMatching__", args("*", "nope")) ==
+        error("Could not find function: nope"));
+}
+
+TEST_CASE("callbacks of all name their instance first (ALL-3)") {
+  Fixture fixture;
+  call("Caller", "__createShared__", args("a"));
+  call("Caller", "__createShared__", args("b"));
+  CHECK(call("Caller", "__callAll__", args("number", "__f__1")) ==
+        result({json{{"id", "a"}}, json{{"id", "b"}}}));
+  const json expected{{"i", "__f__1"}, {"s", "d/h/c"}};
+  REQUIRE(fixture.callbacks.size() == 2);
+  for (std::size_t i = 0; i < 2; ++i) {
+    json callback = fixture.callbacks[i];
+    CHECK(callback["a"] == json::array({i == 0 ? "a" : "b", 7}));
+    callback.erase("a");
+    CHECK(callback == expected);
+  }
+}
+
 // ####################### What is published #######################
 
 TEST_CASE("classes and functions are listed with their signatures") {
@@ -973,7 +1110,8 @@ TEST_CASE("classes and functions are listed with their signatures") {
   std::sort(statics.begin(), statics.end());
   CHECK(statics ==
         std::vector<std::string>{
-            "__createIsolated__-string", "__createIsolated__-string:number",
+            "__callAll__", "__callMatching__", "__createIsolated__-string",
+            "__createIsolated__-string:number",
             "__createIsolated__-string:string:number",
             "__createShared__-string", "__createShared__-string:number",
             "__createShared__-string:string:number", "__delete__-string"});
@@ -984,6 +1122,12 @@ TEST_CASE("classes and functions are listed with their signatures") {
 
 TEST_CASE("a class with nothing but static functions is listed") {
   CHECK(has(LocalFactory::get_classes(), "Echo"));
+  // without instances there is nothing to call them all
+  const auto statics = LocalFactory::get_static_functions("Echo");
+  CHECK_FALSE(has(statics, "__callAll__"));
+  CHECK_FALSE(has(statics, "__callMatching__"));
+  CHECK(call("Echo", "__callAll__", args("integer", 1)) ==
+        error("Could not find function: __callAll__"));
 }
 
 TEST_CASE("documentation is published") {

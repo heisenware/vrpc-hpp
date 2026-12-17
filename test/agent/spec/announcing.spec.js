@@ -105,6 +105,8 @@ describe('An agent announces', () => {
         'value'
       ])
       assert.deepEqual(info.staticFunctions.sort(), [
+        '__callAll__',
+        '__callMatching__',
         '__createIsolated__-string',
         '__createIsolated__-string:number',
         '__createShared__-string',

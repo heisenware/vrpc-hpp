@@ -13,6 +13,7 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -74,6 +75,11 @@ class VrpcAgent {
   // when they go: subscriptions or isolated instances. With the calls that are
   // about to add some.
   std::unordered_map<std::string, std::set<const Call*>> _watched;
+
+  // Promises of two agents must not be mistaken for each other by a client that
+  // waits for both
+  const std::string _process_id = generate_process_id();
+  std::uint64_t _promises = 0;
 
   // Calls the worker did not start yet, and the one it runs
   std::deque<std::shared_ptr<Call>> _waiting;
@@ -683,11 +689,37 @@ class VrpcAgent {
     } catch (...) {
       j["e"] = "Unknown exception";
     }
-    const std::string answer = encode(*call);
+    const auto answers = encode_answers(*call);
     _VRPC_DEBUG << call->name() + " took " + in_seconds(since(started)) + ": " +
-                       answer
+                       answers.back()
                 << std::endl;
-    boost::asio::post(_ioc, [=]() { on_finished(call, answer); });
+    boost::asio::post(_ioc, [=]() { on_finished(call, answers); });
+  }
+
+  // What is published to the sender, in this order
+  std::vector<std::string> encode_answers(Call& call) {
+    const bool is_of_all =
+        call.function == "__callAll__" || call.function == "__callMatching__";
+    json& request = call.request;
+    if (!is_of_all || request.contains("e")) return {encode(call)};
+    // Clients expect a promise, that is an id under which the result follows
+    // (protocol, ALL-2 and CALL-6)
+    json promise = call.answer;
+    promise["r"] = "__p__" + call.function + "-" + _process_id + "-" +
+                   std::to_string(++_promises);
+    json result = call.answer;
+    result["i"] = promise["r"];
+    result["r"] = request["r"];
+    for (auto& entry : result["r"]) {
+      try {
+        entry.dump();
+      } catch (const std::exception& e) {
+        entry = {{"id", entry["id"]},
+                 {"err", {{"message", explain_encoding(e)}}}};
+      }
+    }
+    return {promise.dump(),
+            result.dump(-1, ' ', false, json::error_handler_t::replace)};
   }
 
   // A result that JSON can not represent (text that is not UTF-8) must reach
@@ -701,10 +733,12 @@ class VrpcAgent {
     try {
       return answer.dump();
     } catch (const std::exception& e) {
-      return encode_error(
-          call,
-          std::string("The result cannot be encoded as JSON: ") + e.what());
+      return encode_error(call, explain_encoding(e));
     }
+  }
+
+  static std::string explain_encoding(const std::exception& e) {
+    return std::string("The result cannot be encoded as JSON: ") + e.what();
   }
 
   // An exception's text may come from the system, in an encoding of its own
@@ -737,7 +771,8 @@ class VrpcAgent {
     }
   }
 
-  void on_finished(const CallPtr& call, const std::string& answer) {
+  void on_finished(const CallPtr& call,
+                   const std::vector<std::string>& answers) {
     _current.reset();
     _overdue_timer.cancel();
     _stuck_timer.cancel();
@@ -747,7 +782,7 @@ class VrpcAgent {
                    in_seconds(since(call->started)) +
                    ", nobody waits for it any more");
     } else if (!call->sender.empty()) {
-      publish(call->sender, answer);
+      for (const auto& answer : answers) publish(call->sender, answer);
     }
   }
 
@@ -984,6 +1019,26 @@ class VrpcAgent {
 #else
     return "other";
 #endif
+  }
+
+  static std::string generate_process_id() {
+    // Some compilers have a random_device that always says the same
+    std::random_device device;
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    const auto ticks = static_cast<std::uint64_t>(now.count());
+    const auto place = reinterpret_cast<std::uintptr_t>(&device);
+    std::seed_seq seed{
+        static_cast<std::uint32_t>(device()), static_cast<std::uint32_t>(ticks),
+        static_cast<std::uint32_t>(ticks >> 32),
+        static_cast<std::uint32_t>(place),
+        static_cast<std::uint32_t>(std::hash<std::string>{}(get_hostname()))};
+    std::mt19937 engine(seed);
+    const std::string letters =
+        "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    std::uniform_int_distribution<std::size_t> pick(0, letters.size() - 1);
+    std::string id;
+    while (id.size() < 8) id += letters[pick(engine)];
+    return id;
   }
 
   std::string generate_client_id() {

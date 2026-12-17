@@ -13,6 +13,7 @@ This version speaks protocol 4 of VRPC, as vrpc-js does since 3.15.0. Clients of
 
 - **An event function is called once, however many clients listen**: each client used to add a listener of its own, that was called forever, also when the client was long gone. Now one listener serves all, and the subscriptions of a client go with it.
 - **`vrpc::Registration`** (`<vrpc/registration.hpp>`): what an event function may return to let go of its listener when nobody listens any more, and to greet those who begin to. See "Events" in docs/adapter.md.
+- **All instances can be called at once** (`callAll`), or those a selection has (protocol, section 11). Events of all instances need a single subscription. Without a selection such a call was not answered before.
 - **Subscriptions survive**: clients of protocol 4 renew them when the agent was restarted, and hear of every event once.
 - **Registrations can be listed and ended** by clients, and everybody who listened is told.
 - **A const member function declares that calling it changes nothing**: its meta data carries `"nosideeffects": true` (VRPC protocol, section 16.3), by the language's own promise - `VRPC_CONST_MEMBER_FUNCTION`, `VRPC_VOID_MEMBER_FUNCTION_CONST` and the documented variant alike. An overload of the same signature that is not const takes the declaration back. A broker that reads class infos can then let a connection call exactly such functions.

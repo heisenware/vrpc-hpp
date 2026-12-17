@@ -213,6 +213,48 @@ describe('The JavaScript client', () => {
     await until(async () => (await mine.listeners()) === 0, 'the release')
   })
 
+  it('calls all instances, or a selection of them', async () => {
+    const where = { agent: first.name, className: 'Thermometer' }
+    for (const instance of ['hall-1', 'hall-2', 'yard']) {
+      await client.create({ ...where, instance })
+    }
+    const all = { ...where, functionName: 'listeners' }
+    const everybody = await client.callAll(all)
+    assert.ok(everybody.length >= 3)
+    assert.deepEqual(await client.callAll({ ...all, instances: 'hall-*' }), [
+      { id: 'hall-1', val: 0 },
+      { id: 'hall-2', val: 0 }
+    ])
+    const mixed = await client.callAll({
+      className: 'Thermometer',
+      functionName: 'listeners',
+      agent: [first.name, second.name],
+      instances: ['yard', 'hall-2']
+    })
+    assert.deepEqual(mixed, [
+      { agent: first.name, id: 'hall-2', val: 0 },
+      { agent: first.name, id: 'yard', val: 0 }
+    ])
+
+    const heard = []
+    const listener = (id, value) => heard.push([id, value])
+    await client.callAll({
+      ...where,
+      functionName: 'onValue',
+      args: [listener],
+      instances: 'hall-*'
+    })
+    await until(() => heard.length === 2, 'both greetings')
+    const hall = await client.getInstance('hall-1', where)
+    const yard = await client.getInstance('yard', where)
+    await yard.set(5)
+    await hall.set(6)
+    await until(() => heard.length === 3, 'the event')
+    assert.deepEqual(heard, [['hall-1', 0], ['hall-2', 0], ['hall-1', 6]])
+    await client.unsubscribe(listener)
+    await until(async () => (await hall.listeners()) === 0, 'the release')
+  })
+
   it('lists registrations, ends them, and hears of it', async () => {
     const where = {
       agent: first.name,

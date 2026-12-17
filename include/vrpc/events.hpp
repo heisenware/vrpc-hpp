@@ -66,6 +66,15 @@ inline bool speaks_4(const json& version) {
   return version.is_number() && version.get<double>() >= 4;
 }
 
+// Who is called by all instances of a class gets the name of the one that calls
+// first (ALL-3). Without an instance the arguments are as they are.
+inline json name_instance(const json& instance, const json& args) {
+  if (instance.is_null()) return args;
+  json named = json::array({instance});
+  for (const auto& arg : args) named.push_back(arg);
+  return named;
+}
+
 // Makes equal arguments equal texts: objects are sorted already, 1.0 is a 1
 inline json normalize(const json& value) {
   if (value.is_number_float()) {
@@ -140,6 +149,8 @@ class Events {
     std::string sender;
     json version;
     json label;
+    // Whether it is one of all instances, whose events tell which one it was
+    bool is_of_all;
   };
   // By id, which names the topic the events go to
   typedef std::map<std::string, Subscription> Subscriptions;
@@ -230,7 +241,7 @@ class Events {
    * Adds the subscriptions of a request. Throws for one that its client uses
    * for something else already (EV-6).
    */
-  Declaration declare(const json& request) {
+  Declaration declare(const json& request, const bool is_of_all) {
     const std::string context = request.at("c").get<std::string>();
     const std::string function = request.at("f").get<std::string>();
     const json& args = request.at("a");
@@ -261,9 +272,12 @@ class Events {
         continue;
       }
       const auto added = source->_listeners[i].emplace(ids[i], Subscription());
-      if (added.second) declaration.newcomers.push_back(ids[i]);
-      // The latest declaration counts
       Subscription& subscription = added.first->second;
+      if (added.second) {
+        declaration.newcomers.push_back(ids[i]);
+        subscription.is_of_all = is_of_all;
+      }
+      // The latest declaration counts
       subscription.sender = request.value("s", "");
       subscription.version = version;
       const auto labels = request.find("l");
@@ -293,7 +307,10 @@ class Events {
         }
         for (const auto& kv : source->_listeners[index]) {
           if (is_greeting && kv.first != source->_greeted) continue;
-          messages.push_back(make_message(kv.first, kv.second, "a", args));
+          const json instance =
+              kv.second.is_of_all ? json(source->_context) : json();
+          messages.push_back(make_message(kv.first, kv.second, "a",
+                                          name_instance(instance, args)));
         }
       }
       for (const auto& message : messages) init<CallbackHandler>()(message);
@@ -464,8 +481,8 @@ class Events {
       json subscriptions = json::array();
       for (const auto& listener : source._listeners) {
         for (const auto& subscription : listener) {
-          subscriptions.push_back(
-              {{"label", subscription.second.label}, {"callAll", false}});
+          subscriptions.push_back({{"label", subscription.second.label},
+                                   {"callAll", subscription.second.is_of_all}});
         }
       }
       list.push_back({{"function", source._function},
