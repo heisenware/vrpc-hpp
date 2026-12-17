@@ -10,12 +10,11 @@ that creating VRPC bindings still remains a trivial task...
 > In order to follow this example from scratch, create a new directory (e.g.
 > vrpc-bar-agent) and cd into it.
 >
-> Next, download and unpack the VRPC C++ tarball
-> (containing the header-only library):
+> Next, get the VRPC headers:
 >
 > ```bash
-> wget https://vrpc.io/vrpc-3.0.0.tar.gz
-> tar -xzf vrpc.tar.gz
+> git clone --depth 1 https://github.com/heisenware/vrpc-hpp.git
+> cp -r vrpc-hpp/include/vrpc .
 > ```
 >
 > Finally create a directory `src` and you are good to go.
@@ -162,17 +161,17 @@ a `main.cpp` file.
 
 namespace vrpc {
 
-// Adapt custom type: Bottle
+// Register custom type: Bottle
 VRPC_DEFINE_TYPE(Bottle, name, category, country);
 
-// Adapt static function
+// Register static function
 VRPC_STATIC_FUNCTION(Bar, std::string, philosophy)
 
-// Adapt constructors
+// Register constructors
 VRPC_CTOR(Bar)
 VRPC_CTOR(Bar, const Bar::Selection&)
 
-// Adapt member functions
+// Register member functions
 VRPC_MEMBER_FUNCTION_X(Bar,
                      void, "",
                      addBottle, "Adds a bottle to the bar",
@@ -199,9 +198,9 @@ As you can see, even complex code can be adapted using VRPC macros.
 Note the usage of `VRPC_MEMBER_FUNCTION_X`, which allows you to put meta
 information to the adapted functions.
 
-While this is really helpful for others to use your API (as its shown in the
-browser "intellisensly"), this is the only way to propagate C++ default
-arguments to remote clients.
+This is really helpful for others who use your API, and the only way to tell them
+about C++ default arguments. Those are documentation: a caller still has to pass
+every argument.
 
 ## STEP 3: Compilation
 
@@ -217,9 +216,8 @@ For getting this example working we quickly write a Makefile by hand, like so:
 
 ```Makefile
 TARGET = vrpc-bar-agent
-CPPFLAGS = -I. -Ivrpc/boost -pthread -fPIC -m64 -O3 -std=c++14
+CPPFLAGS = -I. -Ivrpc/boost -pthread -fPIC -m64 -O2 -std=c++14
 LDFLAGS = -pthread
-LDLIBS =
 
 SRCS := $(shell find ./src -name *.cpp)
 OBJS := $(addsuffix .o,$(basename $(SRCS)))
@@ -248,11 +246,10 @@ your agent should build and be ready to use.
 > If you copied the code directly from the browser make sure your IDE
 > inserts tabs and not spaces (as Makefiles need tabs).
 
-Try it by simply running the executable in an all-default setting (using the
-free vrpc.io broker and the default `vrpc` domain):
+Run it, and choose a domain nobody else has in place of `my-domain`:
 
 ```bash
-./vrpc-bar-agent
+./vrpc-bar-agent -d my-domain -a bar-agent
 ```
 
 Once you see the line
@@ -263,74 +260,94 @@ Connecting to message broker... [OK]
 
 appearing in your terminal, you made it and your C++ code is remotely callable!
 
-Convince yourself and point your browser to
-[live.vrpc.io](https://live.vrpc.io). Select `vrpc` as domain name and you
-should see your agent online (it uses your user-, host- and platform name).
-
-Or call your code from another piece of code written in e.g. Javascript. Just
-follow the [Node.js Client](https://vrpc.io/examples/node-client) example.
-
 > **NOTE**
 >
-> As you are using the free but public `vrpc.io` broker your code
-> may be executed by anyone else that uses your domain and agent.
-> While convenient for quick testing or examples like this, it's obviously
-> not an option for production settings. Please refer to the optional steps A-C
-> if you want to make the communication between your agents and clients private.
+> Agents and clients use the public test broker `broker.hivemq.com` unless they
+> are told otherwise. Anybody can call your code there and read what travels.
+> That is convenient for an example like this, and not an option for anything
+> else: see "Use a broker of your own" below.
 
-## Optional steps to make your communication private
+## STEP 4: Call it
 
-Using the services from [Heisenware GmbH](https://heisenware.com) you can make
-your communication private by obtaining an exclusive and access controlled
-domain.
-
-### STEP A: Create a Heisenware account
-
-If you already have an account, simply skip this step.
-
-If not, quickly create a new one
-[here](https://admin.heisenware.cloud/#/createAccount). It takes less than a
-minute and the only thing required is your name and a valid email address.
-
-### STEP B: Get a domain
-
-If you already have a domain, simply skip this step.
-
-If not, navigate to the `Domains` tab in the [Admin
-Tool](https://admin.heisenware.cloud) and click *ADD DOMAIN*, choose a free
-domain and hit *Start 30 days trial* button.
-
-### STEP C: Test connectivity
-
-For any agent to work, you must provide it with a valid domain and access
-token. You get an access token from your [Admin
-Tool](https://admin.heisenware.cloud) using the *Access Control* tab.
-
-Simply copy the default *Agent Token* or create a new one and use this.
-
-Having that you are ready to make the communication to your agent private:
+From any language VRPC has a client for, here from Node.js:
 
 ```bash
-./vrpc-test-agent -d <yourDomain> -t <yourToken> -b ssl://heisenware.cloud:8883
+npm install vrpc
 ```
 
-In case of success you should see an output similar to this:
+*client.js*
+
+```javascript
+const { VrpcClient } = require('vrpc')
+
+async function main () {
+  const client = new VrpcClient({ domain: 'my-domain' })
+  await client.connect()
+
+  // a static function
+  console.log(await client.callStatic({
+    agent: 'bar-agent',
+    className: 'Bar',
+    functionName: 'philosophy'
+  }))
+
+  // the constructor that takes a selection
+  const bar = await client.create({
+    agent: 'bar-agent',
+    className: 'Bar',
+    args: [[{ name: 'Rum', category: 'spirit', country: 'Cuba' }]]
+  })
+
+  // an event
+  await bar.onAdd(bottle => console.log(`new: ${bottle.name}`))
+  await bar.addBottle('Gin', 'spirit', 'England')
+
+  // a function that calls back once, three seconds later
+  await new Promise(async resolve => {
+    console.log(await bar.prepareDrink(message => {
+      console.log(message)
+      resolve()
+    }))
+  })
+
+  // an exception
+  await bar.removeBottle('Water').catch(err => console.log(err.message))
+
+  await client.end()
+}
+
+main()
+```
 
 ```bash
-Domain          : <yourDomain>
-Agent           : <yourAgent>
-Broker          : ssl://heisenware.cloud:8883
-------
-Connecting to message broker... [OK]
+node client.js
 ```
 
-Now, your agent code runs under your private domain and anyone wanting to
-communicate to it needs to be in the same domain and having a valid access
-token to do so. Using the [VRPC App](https://app.vrpc.io) you may even generate access tokens
-with detailed access rights down to a per-function level.
+## Use a broker of your own
 
-**IMPORTANT**
->
-> Use `heisenware.cloud` as broker host when working with professional
-> Heisenware accounts.
->
+Any MQTT broker will do. To run Mosquitto on your computer, reachable from there
+only:
+
+```bash
+docker run --rm -p 127.0.0.1:1883:1883 eclipse-mosquitto:2 mosquitto -c /mosquitto-no-auth.conf
+```
+
+Then tell the agent
+
+```bash
+./vrpc-bar-agent -d my-domain -a bar-agent -b mqtt://localhost:1883
+```
+
+and the client:
+
+```javascript
+const client = new VrpcClient({
+  domain: 'my-domain',
+  broker: 'mqtt://localhost:1883'
+})
+```
+
+A broker that asks who connects gets its answer from `-u <user> -p <password>`,
+and from `username` and `password` of the client. See
+[Security](https://vrpc.io/docs/guides/security) for how a broker controls who may
+call what.

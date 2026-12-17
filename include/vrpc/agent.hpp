@@ -153,10 +153,11 @@ class VrpcAgent {
     std::string plugin;
     std::string domain = "vrpc";
     bool best_effort = true;
+    // By default a public one, to try things: anybody can call what is there
 #ifdef VRPC_USE_TLS
-    std::string broker = "ssl://vrpc.io:8883";
+    std::string broker = "mqtts://broker.hivemq.com:8883";
 #else
-    std::string broker = "tcp://vrpc.io:1883";
+    std::string broker = "mqtt://broker.hivemq.com:1883";
 #endif
 
     // Connect to a broker only that has a certificate for its host name, from

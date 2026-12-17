@@ -119,9 +119,9 @@ TEST_CASE("the defaults are those the documentation names") {
   const VrpcAgent::Options options;
   CHECK(options.domain == "vrpc");
 #ifdef VRPC_USE_TLS
-  CHECK(options.broker == "ssl://vrpc.io:8883");
+  CHECK(options.broker == "mqtts://broker.hivemq.com:8883");
 #else
-  CHECK(options.broker == "tcp://vrpc.io:1883");
+  CHECK(options.broker == "mqtt://broker.hivemq.com:1883");
 #endif
   CHECK(options.best_effort);
   CHECK(options.call_timeout.count() == 0);

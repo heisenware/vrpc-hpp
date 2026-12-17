@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![C++14](https://img.shields.io/badge/C++-14-blue.svg)](https://isocpp.org/)
 
-**Stop writing API boilerplate.** VRPC (Virtual Remote Procedure Call) allows you to call C++, Node.js, Python, and Arduino classes across any network as if they were local objects. It is perfect for microservices, IoT edge devices, and directly driving React frontends—without the need for REST, GraphQL, or WebSocket boilerplate.
+**Stop writing API boilerplate.** VRPC (Variadic Remote Procedure Call) allows you to call C++, Node.js, Python, and Arduino classes across any network as if they were local objects. It is perfect for microservices, IoT edge devices, and directly driving React frontends—without the need for REST, GraphQL, or WebSocket boilerplate.
 
 This repository provides the **C++ Agent**, allowing you to non-intrusively bind your existing C++ code and make it remotely controllable in minutes.
 
@@ -96,6 +96,18 @@ VRPC_MEMBER_FUNCTION(Foo, int, increment)
 VRPC_MEMBER_FUNCTION(Foo, vrpc::Registration, onValue, VRPC_CALLBACK(int))
 ```
 
+The agent is all that is left to write:
+
+```cpp
+// main.cpp
+#include <vrpc/agent.hpp>
+
+int main(int argc, char** argv) {
+  auto agent = vrpc::VrpcAgent::from_commandline(argc, argv);
+  if (agent) agent->serve();
+}
+```
+
 ### 4. Build and Start the Agent
 
 VRPC is designed for the modern web and uses TLS/SSL to connect securely to your broker (`mqtts://` or `ssl://`). This requires OpenSSL.
@@ -117,6 +129,8 @@ make
 # Start the agent and connect securely!
 ./my_vrpc_agent -d my_domain -a cpp_edge_device -b mqtts://broker.hivemq.com:8883 --verify-broker
 ```
+
+`broker.hivemq.com` is a public test broker and the default of agents and clients. Anybody can call an agent there and read what travels: use a domain of your own, and for anything real a broker of your own.
 
 Without `--verify-broker` the connection is encrypted, but the agent does not check whether it really talks to your broker. For a broker with a certificate of your own use `--ca-file <file>`, see [the agent's documentation](docs/agent.md#the-connection).
 
@@ -170,22 +184,27 @@ main().catch(console.error)
 node index.js
 ```
 
+It keeps listening until you stop it.
+
 ## The VRPC Ecosystem
 
 Write your performance-critical code in **C++**, your data-science scripts in **Python**, your business logic in **Node.js**, and your IoT firmware on **Arduino**. Call them all identically.
 
 - [VRPC for Node.js / Browser](https://github.com/heisenware/vrpc-js)
-- [VRPC for Python](https://github.com/heisenware/vrpc-python)
+- [VRPC for Python](https://github.com/heisenware/vrpc-py)
 - [VRPC for Arduino / ESP32](https://github.com/heisenware/vrpc-arduino)
 - [VRPC for React](https://github.com/heisenware/vrpc-react)
 
 ## Documentation
 
-For detailed installation instructions, CMake integration, advanced macro usage, and architecture overviews, please visit our official documentation at **[vrpc.io/docs](https://vrpc.io/docs)**.
+- [Binding your code](docs/adapter.md): all macros, what callers may send, instances and events
+- [The agent](docs/agent.md): its options, the connection, and calls that block
+- Examples: [a first agent](examples/01-foo/README.md) and [a more realistic one](examples/02-bar/README.md)
+- [vrpc.io/docs](https://vrpc.io/docs): how VRPC works, clients, and security
 
 ## Contributing
 
-Contributions are welcome! Whether it's reporting a bug, proposing a new feature, or submitting a pull request, we'd love your help to make VRPC even better. Please read our [Contributing Guidelines](CONTRIBUTING.md) to get started.
+Contributions are welcome! Whether it's reporting a bug, proposing a new feature, or submitting a pull request, we'd love your help to make VRPC even better. Please read our [Contributing Guidelines](.github/CONTRIBUTING.md) to get started.
 
 ## License
 

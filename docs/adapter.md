@@ -157,8 +157,8 @@ the request at once, and the results follow when all instances are through.
 You may want to add function and parameter documentation to the bound functions
 in order to help other users to understand how your API works.
 
-**IMPORTANT** If you want to support **default values** for function arguments,
-adding such meta information is essential!
+This also is the only way to tell others about the **default values** of
+arguments. They are documentation: a caller still has to pass every argument.
 
 Use a `_X` suffix to the binding macro which then allows for the following input:
 

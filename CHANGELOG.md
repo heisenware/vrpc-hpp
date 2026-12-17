@@ -31,6 +31,7 @@ This version speaks protocol 4 of VRPC, as vrpc-js does since 3.15.0. Clients of
 
 ### Changed
 
+- **The default broker is `broker.hivemq.com`**, as in vrpc-js: `vrpc.io` is no broker any more, an agent without `-b` never connected. It is a public one, for trying things: anybody can call an agent there.
 - The agent does not print its password any more when it starts.
 - With TLS the agent tells the host name it looks for (SNI), which brokers behind a shared address need.
 - An agent without TLS warns when the broker's address says `ssl://` or `mqtts://`: its connection is not encrypted.

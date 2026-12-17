@@ -21,7 +21,8 @@ struct Options {
   std::string plugin;
   std::string domain = "vrpc";
   bool best_effort = true;
-  std::string broker = "ssl://vrpc.io:8883"; // without TLS: "tcp://vrpc.io:1883"
+  // without TLS: "mqtt://broker.hivemq.com:1883"
+  std::string broker = "mqtts://broker.hivemq.com:8883";
 
   // see "The connection"
   bool verify_broker = false;
@@ -41,7 +42,9 @@ struct Options {
 Simple struct holding configuration options needed for `VrpcAgent` construction.
 
 `broker` needs a scheme: `ssl://` or `mqtts://` for TLS, otherwise `tcp://` or
-`mqtt://`. An agent without a name is named
+`mqtt://`. The default is a public test broker, the same as in vrpc-js: anybody
+can call an agent there and read what travels. Use a broker of your own for
+anything real. An agent without a name is named
 `<user>-<path id>@<hostname>-<platform>-cpp`. Name agents explicitly in
 production. The names of domain and agent must not contain `/`, `+`, `#`, `*` or
 control characters.
@@ -183,8 +186,8 @@ Shared pointer to an VrpcAgent instance.
 void serve();
 ```
 
-Tries to establish a connection to the configured MQTT broker (bound to vrpc.io
-in the community edition) and if successful starts an underlying event-loop.
+Tries to establish a connection to the configured MQTT broker and if successful
+starts an underlying event-loop.
 
 If not successful, `serve` tries re-connecting to the broker.
 
