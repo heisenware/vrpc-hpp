@@ -1,14 +1,16 @@
 name: CI
 on: [push, workflow_dispatch]
 jobs:
-  integration-test:
+  # Agents and a broker, checked in plain MQTT and with the JavaScript client
+  agent:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: test/agent
     steps:
       - uses: actions/checkout@v4
-      - run: ./test.sh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: sudo apt-get update && sudo apt-get install -y libssl-dev
+      - run: ./test/agent/test.sh
 
   linux:
     runs-on: ubuntu-latest
@@ -24,6 +26,17 @@ jobs:
       - run: cmake --build build --parallel
       - run: ctest --test-dir build --output-on-failure
 
+  # musl instead of glibc
+  alpine:
+    runs-on: ubuntu-latest
+    container: alpine:3.22
+    steps:
+      - run: apk add --no-cache git g++ cmake make linux-headers
+      - uses: actions/checkout@v4
+      - run: cmake -S test -B build -DVRPC_USE_BUNDLED_BOOST=ON
+      - run: cmake --build build --parallel
+      - run: ctest --test-dir build --output-on-failure
+
   sanitizers:
     runs-on: ubuntu-latest
     strategy:
@@ -34,7 +47,9 @@ jobs:
       - uses: actions/checkout@v4
       # The thread sanitizer does not start with more random bits than this
       - run: sudo sysctl vm.mmap_rnd_bits=28
-      - run: ./test/worker/test.sh -g -fsanitize=${{ matrix.sanitizer }} -fno-sanitize-recover=all
+      - run: ./test/adapter/test.sh -g -fsanitize=${{ matrix.sanitizer }} -fno-sanitize-recover=all
+      - if: always()
+        run: ./test/worker/test.sh -g -fsanitize=${{ matrix.sanitizer }} -fno-sanitize-recover=all
 
   # Visual Studio, 32 bit being what agents for vendor libraries often need
   windows:

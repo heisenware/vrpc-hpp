@@ -18,24 +18,33 @@ compile() { # <architecture> <output> <source> <further arguments>...
   docker run --rm -u "$(id -u):$(id -g)" -v "$ROOT":/repo:ro -v "$OUT":/out \
     vrpc-hpp-windows-build \
     "$arch-w64-mingw32-g++" -std=c++14 -O1 -Wa,-mbig-obj -D_WIN32_WINNT=0x0A00 \
-    -I/repo/include -isystem /repo/include/vrpc/boost "/repo/test/$source" \
-    -o "/out/$out" -static "$@" -lole32 -luuid -lws2_32 -lmswsock
+    -I/repo/include -isystem /repo/include/vrpc/boost -I/repo/test \
+    "/repo/test/$source" -o "/out/$out" -static "$@" \
+    -lole32 -luuid -lws2_32 -lmswsock
 }
 
 run() { # <executable>
   docker run --rm --init -v "$OUT":/out:ro vrpc-hpp-windows-run \
-    timeout 120 wine "/out/$1" | tail -1 | tr -d '\r'
+    timeout 120 wine "/out/$1" | tr -d '\r'
 }
 
+FAILED=()
 for arch in i686 x86_64; do
-  compile $arch meta-$arch.exe meta/nosideeffects.cpp
-  compile $arch worker-$arch.exe worker/worker.cpp
-  # OpenSSL comes as DLLs, which are not at hand where Wine is: compiled only
-  compile $arch tls-$arch.exe worker/worker.cpp -DVRPC_USE_TLS \
-    -Wl,-Bdynamic -lssl -lcrypto
-  for test in meta worker; do
-    result=$(run $test-$arch.exe)
-    echo "$test-$arch: $result"
-    [ "$result" = "all passed" ]
+  for test in meta/nosideeffects adapter/adapter adapter/macros \
+              worker/worker worker/options; do
+    name=$(basename $test)-$arch
+    compile $arch "$name.exe" $test.cpp
+    run "$name.exe" || FAILED+=("$name")
   done
+  # Compiled only: the one needs a broker, and OpenSSL comes as DLLs, which are
+  # not at hand where Wine is
+  compile $arch agent-$arch.exe agent/agent.cpp
+  compile $arch tls-$arch.exe agent/agent.cpp -DVRPC_USE_TLS \
+    -Wl,-Bdynamic -lssl -lcrypto
 done
+
+if [ ${#FAILED[@]} -gt 0 ]; then
+  echo "failed: ${FAILED[*]}"
+  exit 1
+fi
+echo "all passed"

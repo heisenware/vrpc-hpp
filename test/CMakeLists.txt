@@ -10,14 +10,23 @@ project(vrpc-hpp-tests LANGUAGES CXX)
 add_subdirectory(.. vrpc-hpp)
 enable_testing()
 
-foreach(test IN ITEMS meta/nosideeffects worker/worker)
-  get_filename_component(name ${test} NAME)
-  add_executable(${name} ${test}.cpp)
+function(add_test_program name source)
+  add_executable(${name} ${source})
   target_link_libraries(${name} PRIVATE vrpc::vrpc)
+  target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   if(MSVC)
     # More sections than an object file holds by default
     target_compile_options(${name} PRIVATE /bigobj)
   endif()
+endfunction()
+
+foreach(test IN ITEMS meta/nosideeffects adapter/adapter adapter/macros
+                      worker/worker worker/options)
+  get_filename_component(name ${test} NAME)
+  add_test_program(${name} ${test}.cpp)
   add_test(NAME ${name} COMMAND ${name})
   set_tests_properties(${name} PROPERTIES TIMEOUT 60)
 endforeach()
+
+# Compiled only: it needs a broker, which agent/test.sh brings along
+add_test_program(agent agent/agent.cpp)

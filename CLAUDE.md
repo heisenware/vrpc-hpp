@@ -7,8 +7,8 @@ commit messages.
 - `include/vrpc/adapter.hpp`: macros that bind code, `LocalFactory` that keeps
   and calls it
 - `include/vrpc/agent.hpp`: `VrpcAgent`, the MQTT side
-- `include/vrpc/{boost,mqtt,json.hpp,mqtt.hpp}`: third-party, do not edit or
-  reformat
+- `include/vrpc/{boost,mqtt,json.hpp,mqtt.hpp}`, `test/doctest`: third-party, do
+  not edit or reformat
 
 ## The protocol
 
@@ -30,11 +30,20 @@ at a time. A second thread runs MQTT and takes all decisions about calls.
 
 | Command | What it covers |
 | --- | --- |
-| `test/meta/test.sh` | meta data, no broker |
-| `test/worker/test.sh` | threads, hooks, command line, no broker. Takes compiler flags, e.g. `-g -fsanitize=address,undefined` |
-| `cmake -S test -B build && cmake --build build && ctest --test-dir build` | both of them through the CMake target |
-| `test/windows/test.sh` | both of them for Windows, 32 and 64 bit, MinGW and Wine in Docker |
-| `test/agent/test.sh` | agents, broker and the JavaScript client in Docker |
+| `test/adapter/test.sh` | types, overloads, callbacks, errors, instances, every macro |
+| `test/meta/test.sh` | which functions are declared to change nothing |
+| `test/worker/test.sh` | threads, hooks, command line and options |
+| `cmake -S test -B build && cmake --build build && ctest --test-dir build` | the three above through the CMake target |
+| `test/windows/test.sh` | the same for Windows, 32 and 64 bit, MinGW and Wine in Docker |
+| `test/agent/test.sh` | an agent and a broker: what is on the wire, and the JavaScript client. Needs Node.js, and mosquitto or Docker |
+
+The scripts for adapter and worker take compiler flags, e.g.
+`-g -fsanitize=address,undefined`. `test/agent/test.sh` takes them from
+`CXXFLAGS`, and arguments for mocha, e.g. `--grep isolated`.
+
+C++ tests use doctest (`test/doctest`, third-party). Specs in `test/agent/spec`
+check messages in plain MQTT (`harness.js`); only `client.spec.js` uses vrpc-js.
+A new feature needs a test that fails without it.
 
 `-fsanitize=thread` needs `setarch -R` in front where the kernel randomizes
 more address bits than GCC 13 knows.

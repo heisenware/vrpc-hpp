@@ -1,0 +1,166 @@
+// What an agent takes from its command line and its options, no broker needed
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
+
+#include <vrpc/adapter.hpp>
+#include <vrpc/agent.hpp>
+
+#include <cerrno>
+#include <cstdio>
+#include <regex>
+#include <sstream>
+
+using vrpc::VrpcAgent;
+
+#ifdef __linux__
+// Takes the place of the C library's, to test with and without a login
+static bool has_login = true;
+extern "C" int getlogin_r(char* name, size_t size) {
+  std::snprintf(name, size, "%s", has_login ? "somebody" : "garbage");
+  // Without a login the content is not specified
+  return has_login ? 0 : ENXIO;
+}
+#endif
+
+// Collects what is printed while it lives
+class Printed {
+ public:
+  Printed() : _old(std::cout.rdbuf(_out.rdbuf())) {}
+  ~Printed() { std::cout.rdbuf(_old); }
+  std::string text() const { return _out.str(); }
+
+ private:
+  std::ostringstream _out;
+  std::streambuf* _old;
+};
+
+static std::shared_ptr<VrpcAgent> parse(
+    std::vector<std::string> arguments,
+    const VrpcAgent::Options& defaults = VrpcAgent::Options()) {
+  arguments.insert(arguments.begin(), "agent");
+  std::vector<char*> argv;
+  for (auto& argument : arguments) argv.push_back(&argument[0]);
+  return VrpcAgent::from_commandline(static_cast<int>(argv.size()), argv.data(),
+                                     defaults);
+}
+
+// What an agent says about itself when it starts. It ends at once, and nobody
+// listens on that port.
+static std::string introduction(std::vector<std::string> arguments,
+                                VrpcAgent::Options defaults = {}) {
+  std::shared_ptr<VrpcAgent> agent;
+  defaults.on_worker_start = [&] { agent->end(); };
+  arguments.insert(arguments.end(), {"-b", "tcp://127.0.0.1:1"});
+  agent = parse(arguments, defaults);
+  REQUIRE(agent);
+  Printed printed;
+  agent->serve();
+  return printed.text();
+}
+
+static bool contains(const std::string& text, const std::string& part) {
+  return text.find(part) != std::string::npos;
+}
+
+TEST_CASE("the command line names the agent") {
+  const std::string text =
+      introduction({"-d", "some.domain", "-a", "some-agent", "-u", "me"});
+  CAPTURE(text);
+  CHECK(contains(text, "Domain : some.domain\n"));
+  CHECK(contains(text, "Agent  : some-agent\n"));
+  CHECK(contains(text, "Broker : tcp://127.0.0.1:1\n"));
+  CHECK(contains(text, "Username : me\n"));
+}
+
+TEST_CASE("the command line goes before the program's options") {
+  VrpcAgent::Options defaults;
+  defaults.domain = "programmed.domain";
+  defaults.agent = "programmed-agent";
+  const std::string text = introduction({"-a", "another-agent"}, defaults);
+  CAPTURE(text);
+  CHECK(contains(text, "Domain : programmed.domain\n"));
+  CHECK(contains(text, "Agent  : another-agent\n"));
+}
+
+TEST_CASE("the password is not printed") {
+  const std::string text = introduction({"-u", "me", "-p", "s3cret"});
+  CHECK_FALSE(contains(text, "s3cret"));
+  CHECK(contains(text, "Password : ***\n"));
+}
+
+TEST_CASE("--help and --version print and create no agent") {
+  Printed printed;
+  SUBCASE("--help") {
+    CHECK_FALSE(parse({"--help"}));
+    for (const auto& option :
+         {"-d ", "-a ", "-u ", "-p ", "-b ", "-v ", "--bestEffort",
+          "--no-bestEffort", "--call-timeout", "--max-queued-calls",
+          "--stuck-after"}) {
+      CAPTURE(option);
+      CHECK(contains(printed.text(), option));
+    }
+  }
+  SUBCASE("--version") {
+    CHECK_FALSE(parse({"--version"}));
+    std::ostringstream version;
+    version << VRPC_VERSION_MAJOR << "." << VRPC_VERSION_MINOR << "."
+            << VRPC_VERSION_PATCH << "\n";
+    CHECK(printed.text() == version.str());
+  }
+}
+
+TEST_CASE("the defaults are those the documentation names") {
+  const VrpcAgent::Options options;
+  CHECK(options.domain == "vrpc");
+#ifdef VRPC_USE_TLS
+  CHECK(options.broker == "ssl://vrpc.io:8883");
+#else
+  CHECK(options.broker == "tcp://vrpc.io:1883");
+#endif
+  CHECK(options.best_effort);
+  CHECK(options.call_timeout.count() == 0);
+  CHECK(options.max_queued_calls == 0);
+  CHECK(options.stuck_after.count() == 0);
+}
+
+TEST_CASE("a broker needs a scheme") {
+  CHECK_THROWS_AS(parse({"-b", "localhost"}), std::runtime_error);
+  CHECK_THROWS_AS(parse({"-b", "localhost:1883"}), std::runtime_error);
+  for (const auto& scheme : {"tcp", "mqtt", "ssl", "mqtts"}) {
+    CAPTURE(scheme);
+    CHECK_NOTHROW(parse({"-b", std::string(scheme) + "://localhost"}));
+    CHECK_NOTHROW(parse({"-b", std::string(scheme) + "://localhost:1883"}));
+  }
+}
+
+#ifdef __linux__
+TEST_CASE("an agent without a name gets one that tells where it runs") {
+  has_login = true;
+  SUBCASE("with a login") {
+    const std::string text = introduction({});
+    CAPTURE(text);
+    CHECK(std::regex_search(
+        text, std::regex("Agent  : somebody-\\d+@[^\\n]+-linux-cpp\\n")));
+    // and keeps it
+    CHECK(introduction({}) == text);
+  }
+  SUBCASE("without a login, as in a container or a service") {
+    has_login = false;
+    const std::string text = introduction({});
+    CAPTURE(text);
+    CHECK(std::regex_search(
+        text, std::regex("Agent  : [^-\\n]+-\\d+@[^\\n]+-linux-cpp\\n")));
+    CHECK_FALSE(contains(text, "garbage"));
+  }
+}
+#endif
+
+TEST_CASE("an exception of on_worker_start leaves serve()") {
+  VrpcAgent::Options options;
+  options.agent = "agent";
+  options.broker = "tcp://127.0.0.1:1";
+  options.on_worker_start = [] { throw std::runtime_error("no library"); };
+  Printed printed;
+  const auto agent = VrpcAgent::create(options);
+  CHECK_THROWS_WITH_AS(agent->serve(), "no library", std::runtime_error);
+}

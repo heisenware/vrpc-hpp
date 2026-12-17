@@ -1,0 +1,7 @@
+{
+  "require": "./harness.js",
+  "spec": "spec/*.spec.js",
+  "timeout": 30000,
+  "parallel": true,
+  "exit": true
+}
